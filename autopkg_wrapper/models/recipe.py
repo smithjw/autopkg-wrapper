@@ -7,6 +7,8 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
+from autopkg_wrapper.utils.autopkg_prefs import get_override_dirs, load_autopkg_prefs
+
 
 class Recipe:
     def __init__(self, name: str, post_processors: list = None):
@@ -133,80 +135,29 @@ class Recipe:
 
     def _find_recipe_file_path(self, args) -> Path | None:
         """Find the full path to the recipe file."""
-        import json
-
-        # Try to get recipe override directory from args or prefs
-        recipe_override_dir = None
-
         if getattr(args, "overrides_repo_path", None):
-            recipe_override_dir = Path(args.overrides_repo_path)
-            logging.debug(f"Using overrides_repo_path: {recipe_override_dir}")
-        elif getattr(args, "autopkg_prefs", None):
-            autopkg_prefs_path = Path(args.autopkg_prefs).resolve()
+            override_dirs = [Path(args.overrides_repo_path)]
+        else:
             try:
-                if autopkg_prefs_path.suffix == ".json":
-                    with open(autopkg_prefs_path) as f:
-                        autopkg_prefs = json.load(f)
-                elif autopkg_prefs_path.suffix == ".plist":
-                    autopkg_prefs = plistlib.loads(autopkg_prefs_path.read_bytes())
-                else:
-                    return None
-
-                recipe_override_dir = Path(
-                    autopkg_prefs.get("RECIPE_OVERRIDE_DIRS", "")
-                ).resolve()
-                logging.debug(
-                    f"Using RECIPE_OVERRIDE_DIRS from prefs: {recipe_override_dir}"
-                )
-            except Exception as e:
+                prefs = load_autopkg_prefs(getattr(args, "autopkg_prefs", None))
+            except (OSError, ValueError) as e:
                 logging.debug(f"Failed to read autopkg prefs: {e}")
                 return None
-        else:
-            # Try default location
-            user_home = Path.home()
-            autopkg_prefs_path = (
-                user_home / "Library/Preferences/com.github.autopkg.plist"
-            )
-            if autopkg_prefs_path.is_file():
-                try:
-                    autopkg_prefs = plistlib.loads(
-                        autopkg_prefs_path.resolve().read_bytes()
-                    )
-                    recipe_override_dir = Path(
-                        autopkg_prefs.get("RECIPE_OVERRIDE_DIRS", "")
-                    ).resolve()
-                    logging.debug(
-                        f"Using RECIPE_OVERRIDE_DIRS from default prefs: {recipe_override_dir}"
-                    )
-                except Exception as e:
-                    logging.debug(f"Failed to read default autopkg prefs: {e}")
-                    return None
+            override_dirs = get_override_dirs(prefs)
 
-        if not recipe_override_dir or not recipe_override_dir.exists():
-            logging.debug(f"Recipe override directory not found: {recipe_override_dir}")
-            return None
-
-        # Search for the recipe file with common extensions
         # Recipe files can be: Name.recipe.yaml, Name.recipe, Name.recipe.plist
-        possible_extensions = [".recipe.yaml", ".recipe", ".recipe.plist"]
+        file_names = [
+            f"{self.name}{ext}" for ext in (".recipe.yaml", ".recipe", ".recipe.plist")
+        ]
 
-        for ext in possible_extensions:
-            recipe_file = recipe_override_dir / f"{self.name}{ext}"
-            if recipe_file.exists():
-                logging.debug(f"Found recipe file: {recipe_file}")
-                return recipe_file
-
-        # Search in subdirectories
-        logging.debug(
-            f"Searching subdirectories of {recipe_override_dir} for {self.name}"
-        )
-        for root, _dirs, files in recipe_override_dir.walk():
-            for ext in possible_extensions:
-                full_name = f"{self.name}{ext}"
-                if full_name in files:
-                    found_path = root / full_name
-                    logging.debug(f"Found recipe file in subdirectory: {found_path}")
-                    return found_path
+        for override_dir in override_dirs:
+            logging.debug(f"Searching {override_dir} for {self.name}")
+            # walk() starts with the folder itself, and yields nothing if it's missing
+            for root, _dirs, files in override_dir.walk():
+                for file_name in file_names:
+                    if file_name in files:
+                        logging.debug(f"Found recipe file: {root / file_name}")
+                        return root / file_name
 
         logging.debug(f"Recipe file not found for {self.name}")
         return None

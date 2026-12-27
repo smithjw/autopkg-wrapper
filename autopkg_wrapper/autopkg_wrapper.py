@@ -2,7 +2,6 @@
 import glob as glob_module
 import json
 import logging
-import plistlib
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +11,7 @@ import autopkg_wrapper.utils.git_functions as git
 from autopkg_wrapper.models.recipe import Recipe
 from autopkg_wrapper.notifier import slack
 from autopkg_wrapper.utils.args import setup_args
+from autopkg_wrapper.utils.autopkg_prefs import get_override_dirs, load_autopkg_prefs
 from autopkg_wrapper.utils.logging import setup_logger
 from autopkg_wrapper.utils.recipe_batching import (
     build_recipe_batches,
@@ -110,39 +110,32 @@ def discover_recipes_from_glob(
 
 def get_override_repo_info(args):
     if args.overrides_repo_path:
-        recipe_override_dirs = args.overrides_repo_path
+        recipe_override_dirs = [Path(args.overrides_repo_path)]
 
     else:
-        logging.debug("Trying to determine overrides dir from default paths")
-
-        if args.autopkg_prefs:
-            autopkg_prefs_path = Path(args.autopkg_prefs).resolve()
-
-            if autopkg_prefs_path.suffix == ".json":
-                with open(autopkg_prefs_path) as f:
-                    autopkg_prefs = json.load(f)
-            elif autopkg_prefs_path.suffix == ".plist":
-                autopkg_prefs = plistlib.loads(autopkg_prefs_path.read_bytes())
-        else:
-            user_home = Path.home()
-            autopkg_prefs_path = (
-                user_home / "Library/Preferences/com.github.autopkg.plist"
-            )
-
-            if autopkg_prefs_path.is_file():
-                autopkg_prefs = plistlib.loads(
-                    autopkg_prefs_path.resolve().read_bytes()
-                )
-
-        logging.debug(f"autopkg prefs path: {autopkg_prefs_path}")
+        logging.debug("Trying to determine overrides dir from AutoPkg preferences")
+        autopkg_prefs = load_autopkg_prefs(args.autopkg_prefs)
         # Only log the names: prefs often hold passwords and API tokens
         logging.debug(f"autopkg prefs keys: {sorted(autopkg_prefs)}")
-        recipe_override_dirs = Path(autopkg_prefs["RECIPE_OVERRIDE_DIRS"]).resolve()
+        recipe_override_dirs = get_override_dirs(autopkg_prefs)
 
-    if Path(recipe_override_dirs / ".git").is_dir():
-        override_repo_path = recipe_override_dirs
-    elif Path(recipe_override_dirs.parent / ".git").is_dir():
-        override_repo_path = recipe_override_dirs.parent
+    # The repo is an overrides folder or the folder right above it. In a worktree or
+    # submodule .git is a file, so only check that it exists.
+    override_repo_path = next(
+        (
+            path
+            for override_dir in recipe_override_dirs
+            for path in (override_dir, override_dir.parent)
+            if (path / ".git").exists()
+        ),
+        None,
+    )
+    if override_repo_path is None:
+        looked_in = ", ".join(str(d) for d in recipe_override_dirs)
+        raise ValueError(
+            f"No Git repository found for the recipe overrides (looked in {looked_in}). "
+            "Set --overrides-repo-path, or use --disable-git-commands."
+        )
 
     logging.debug(f"Override Repo Path: {override_repo_path}")
 
