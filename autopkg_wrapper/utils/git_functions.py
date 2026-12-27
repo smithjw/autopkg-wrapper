@@ -3,7 +3,7 @@ import re
 import subprocess
 from datetime import datetime
 
-from github import Github
+from github import Auth, Github, GithubException
 
 # git_info = {
 #         "override_repo_path": override_repo_path,
@@ -152,18 +152,67 @@ def push_branch(git_info):
     return push
 
 
+def _get_github_repo(git_info):
+    token = git_info["github_token"]
+    g = Github(auth=Auth.Token(token) if token else None)
+    return g.get_repo(git_info["override_repo_remote_ref"])
+
+
+def _validation_errors(error) -> list[dict]:
+    """The details of a GitHub "Validation Failed" response, or an empty list."""
+    if error.status != 422 or not isinstance(error.data, dict):
+        return []
+    return [e for e in error.data.get("errors") or [] if isinstance(e, dict)]
+
+
 def create_pull_request(git_info, recipe):
+    """Open a pull request for the trust branch.
+
+    Returns:
+        str: URL of the pull request, new or already open, or None if the trust branch
+        has nothing to merge
+    """
     title = f"Update Trust Information: {recipe.identifier}"
     body = f"""
 Recipe Verification information is out-of-date for {recipe.identifier}.
 Please review and merge the updated trust information for this override.
     """
 
-    g = Github(git_info["github_token"])
-    repo = g.get_repo(git_info["override_repo_remote_ref"])
-    pr = repo.create_pull(
-        title=title, body=body, head=git_info["override_trust_branch"], base="main"
-    )
+    repo = _get_github_repo(git_info)
+    head = git_info["override_trust_branch"]
+    pr = None
+
+    # "main" where there is one, otherwise whatever the repo uses instead
+    for base in dict.fromkeys(["main", repo.default_branch]):
+        try:
+            pr = repo.create_pull(title=title, body=body, head=head, base=base)
+            break
+        except GithubException as e:
+            errors = _validation_errors(e)
+            invalid_fields = {
+                err.get("field") for err in errors if err.get("code") == "invalid"
+            }
+            messages = " ".join(str(err.get("message", "")) for err in errors)
+
+            if "head" in invalid_fields:
+                logging.debug(f"Branch {head} is not on GitHub")
+                return None
+            if "No commits between" in messages:
+                logging.debug(f"Branch {head} has nothing that {base} doesn't have")
+                return None
+            if "pull request already exists" in messages:
+                owner = git_info["override_repo_remote_ref"].split("/")[0]
+                open_prs = repo.get_pulls(state="open", head=f"{owner}:{head}")
+                pr = next(iter(open_prs), None)
+                if pr is None:
+                    raise
+                logging.info(f"A pull request for {head} is already open")
+                break
+            if "base" in invalid_fields and base != repo.default_branch:
+                logging.debug(f"No {base} branch on GitHub")
+                continue
+            raise
+
     pr_url = f"{git_info['override_repo_url']}/pull/{pr.number}"
 
     logging.debug(f"PR URL: {pr_url}")
@@ -186,8 +235,7 @@ def create_issue_for_failed_recipes(git_info, failed_recipes):
         logging.debug("No failed recipes to report")
         return None
 
-    g = Github(git_info["github_token"])
-    repo = g.get_repo(git_info["override_repo_remote_ref"])
+    repo = _get_github_repo(git_info)
 
     # Create issue title and body
     current_date = datetime.now().strftime("%Y-%m-%d")
