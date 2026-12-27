@@ -4,7 +4,6 @@ import logging
 import plistlib
 import subprocess
 from datetime import datetime
-from itertools import chain
 from pathlib import Path
 
 from autopkg_wrapper.utils.autopkg_prefs import get_override_dirs, load_autopkg_prefs
@@ -56,15 +55,21 @@ class Recipe:
         """
         return self.name
 
+    @staticmethod
+    def _prefs_options(args) -> list[str]:
+        if not args.autopkg_prefs:
+            return []
+        return ["--prefs", args.autopkg_prefs.as_posix()]
+
+    @staticmethod
+    def _verbose_options(args) -> list[str]:
+        return ["-vvvv"] if args.debug else []
+
     def verify_trust_info(self, args):
-        verbose_output = ["-vvvv"] if args.debug else []
-        prefs_file = (
-            ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-        )
         cmd = (
             [args.autopkg_bin, "verify-trust-info", self.name]
-            + verbose_output
-            + prefs_file
+            + self._verbose_options(args)
+            + self._prefs_options(args)
         )
         logging.debug(f"cmd: {cmd}")
 
@@ -81,10 +86,12 @@ class Recipe:
         return self.verified
 
     def update_trust_info(self, args):
-        prefs_file = (
-            ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-        )
-        cmd = [args.autopkg_bin, "update-trust-info", self.name] + prefs_file
+        cmd = [
+            args.autopkg_bin,
+            "update-trust-info",
+            self.name,
+            *self._prefs_options(args),
+        ]
         logging.debug(f"cmd: {cmd}")
 
         if getattr(args, "dry_run", False):
@@ -177,92 +184,59 @@ class Recipe:
 
         return {"imported": imported_items, "failed": failed_items}
 
+    def _report_path(self) -> Path:
+        report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        return Path("/private/tmp/autopkg") / f"{self.identifier}-{report_time}.plist"
+
+    def _run_command(self, args, report: Path) -> list:
+        post_processor_options = [
+            option
+            for processor in self.post_processors or []
+            for option in ("--post", processor)
+        ]
+        return (
+            [args.autopkg_bin, "run", self.name, "--report-plist", report]
+            + self._verbose_options(args)
+            + self._prefs_options(args)
+            + post_processor_options
+        )
+
+    def _record_failure(self, message: str):
+        self.error = True
+        self.results["failed"] = [{"message": message}]
+        self.results["imported"] = ""
+
     def run(self, args):
         if getattr(args, "dry_run", False):
-            prefs_file = (
-                ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-            )
-            verbose_output = ["-vvvv"] if args.debug else []
-            post_processor_cmd = (
-                list(
-                    chain.from_iterable(
-                        [("--post", processor) for processor in self.post_processors]
-                    )
-                )
-                if self.post_processors
-                else []
-            )
-            report_dir = Path("/private/tmp/autopkg")
-            report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-            report_name = Path(f"{self.identifier}-{report_time}.plist")
-            report = report_dir / report_name
-            cmd = (
-                [args.autopkg_bin, "run", self.name, "--report-plist", report]
-                + verbose_output
-                + prefs_file
-                + post_processor_cmd
-            )
             logging.info("Dry run: would run recipe %s", self.identifier)
-            logging.debug(f"cmd: {cmd}")
+            logging.debug(f"cmd: {self._run_command(args, self._report_path())}")
             return self
+
         if self.verified is False:
-            self.error = True
-            self.results["failed"] = [
-                {"message": self.results.get("message", "Trust verification failed")}
-            ]
-            self.results["imported"] = ""
-        else:
-            report_dir = Path("/private/tmp/autopkg")
-            report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-            report_name = Path(f"{self.identifier}-{report_time}.plist")
+            self._record_failure(
+                self.results.get("message", "Trust verification failed")
+            )
+            return self
 
-            report_dir.mkdir(parents=True, exist_ok=True)
-            report = report_dir / report_name
-            report.touch(exist_ok=True)
+        report = self._report_path()
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.touch(exist_ok=True)
 
-            try:
-                prefs_file = (
-                    ["--prefs", args.autopkg_prefs.as_posix()]
-                    if args.autopkg_prefs
-                    else []
-                )
-                verbose_output = ["-vvvv"] if args.debug else []
-                post_processor_cmd = (
-                    list(
-                        chain.from_iterable(
-                            [
-                                ("--post", processor)
-                                for processor in self.post_processors
-                            ]
-                        )
-                    )
-                    if self.post_processors
-                    else []
-                )
-                cmd = (
-                    [args.autopkg_bin, "run", self.name, "--report-plist", report]
-                    + verbose_output
-                    + prefs_file
-                    + post_processor_cmd
-                )
-                logging.debug(f"cmd: {cmd}")
+        cmd = self._run_command(args, report)
+        logging.debug(f"cmd: {cmd}")
 
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode == 0:
-                    report_info = self._parse_report(report)
-                    self.results = report_info
-                else:
-                    self.error = True
-                    error_message = (result.stderr or "").strip()
-                    self.results["failed"] = [{"message": error_message}]
-                    self.results["imported"] = ""
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logging.error(f"Recipe run failed: {e}")
-                self.error = True
-                error_message = (
-                    (result.stderr or "").strip() if "result" in locals() else str(e)
+        stderr = ""
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            stderr = (result.stderr or "").strip()
+            if result.returncode == 0:
+                self.results = self._parse_report(report)
+            else:
+                self._record_failure(
+                    stderr or f"AutoPkg exited with code {result.returncode}"
                 )
-                self.results["failed"] = [{"message": error_message}]
-                self.results["imported"] = ""
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logging.error(f"Recipe run failed: {e}")
+            self._record_failure(stderr or str(e) or type(e).__name__)
 
         return self
