@@ -3,8 +3,10 @@ import glob as glob_module
 import json
 import logging
 import re
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 import autopkg_wrapper.utils.git_functions as git
@@ -621,6 +623,19 @@ def main():
 
     failed_recipes = []
 
+    # Problems that make the run exit with 1. They are collected rather than raised, so
+    # that one failure doesn't cost the other recipes their trust updates,
+    # notifications and reports.
+    run_failures = []
+
+    @contextmanager
+    def keep_going(step: str):
+        try:
+            yield
+        except Exception as e:
+            logging.exception(f"{step} failed: {e}")
+            run_failures.append(step)
+
     if getattr(args, "dry_run", False):
         logging.info("Dry run enabled: no external commands will be executed")
         if args.disable_git_commands:
@@ -637,11 +652,17 @@ def main():
                 "Dry run: would process recipe %s with trust checks and run",
                 r.identifier,
             )
-        process_recipe(
-            recipe=r,
-            disable_recipe_trust_check=args.disable_recipe_trust_check,
-            args=args,
-        )
+        try:
+            process_recipe(
+                recipe=r,
+                disable_recipe_trust_check=args.disable_recipe_trust_check,
+                args=args,
+            )
+        except subprocess.CalledProcessError as e:
+            # AutoPkg could not update this recipe's trust info
+            r.error = True
+            r.results["failed"] = [{"message": r.results.get("message") or str(e)}]
+            run_failures.append(f"Trust update for {r.identifier}")
         # Git updates and notifications are applied serially after all recipes finish
         return r
 
@@ -713,18 +734,23 @@ def main():
         else:
             logging.debug("No git updates required; --disable-git-commands is a no-op")
     elif _needs_git_updates(recipe_list):
-        override_repo_info = get_override_repo_info(args)
-        trust_updates_pushed = publish_trust_updates(
-            recipe_list, override_repo_info, args
-        )
+        with keep_going("Git update"):
+            trust_updates_pushed = False
+            override_repo_info = get_override_repo_info(args)
+            trust_updates_pushed = publish_trust_updates(
+                recipe_list, override_repo_info, args
+            )
 
     # Send notifications serially to simplify rate limiting and ordering
     if args.slack_token:
         if args.dry_run:
             logging.info("Dry run: skipping Slack notifications")
         else:
-            for r in recipe_list:
-                slack.send_notification(recipe=r, token=args.slack_token)
+            failed_notifications = slack.send_notifications(
+                recipe_list, token=args.slack_token
+            )
+            if failed_notifications:
+                run_failures.append("Slack notifications")
 
     # Optionally open a PR for updated trust information
     if args.create_pr and recipe_list:
@@ -733,24 +759,31 @@ def main():
         elif args.disable_git_commands:
             logging.info("Skipping PR creation (disabled git commands)")
         else:
-            if override_repo_info is None:
-                override_repo_info = get_override_repo_info(args)
-            # Choose a representative recipe for the PR title/body
-            rep_recipe = next(
-                (r for r in recipe_list if r.updated is True or r.verified is False),
-                recipe_list[0],
-            )
-            pr_url = git.create_pull_request(
-                git_info=override_repo_info, recipe=rep_recipe
-            )
-            if pr_url:
-                logging.info(f"Created Pull Request for trust info updates: {pr_url}")
-            elif not trust_updates_pushed:
-                raise RuntimeError(
-                    "No pull request opened because the trust updates were not pushed"
+            with keep_going("Pull request"):
+                if override_repo_info is None:
+                    override_repo_info = get_override_repo_info(args)
+                # Choose a representative recipe for the PR title/body
+                rep_recipe = next(
+                    (
+                        r
+                        for r in recipe_list
+                        if r.updated is True or r.verified is False
+                    ),
+                    recipe_list[0],
                 )
-            else:
-                logging.info("No trust updates to open a Pull Request for")
+                pr_url = git.create_pull_request(
+                    git_info=override_repo_info, recipe=rep_recipe
+                )
+                if pr_url:
+                    logging.info(
+                        f"Created Pull Request for trust info updates: {pr_url}"
+                    )
+                elif not trust_updates_pushed:
+                    raise RuntimeError(
+                        "No pull request opened because the trust updates were not pushed"
+                    )
+                else:
+                    logging.info("No trust updates to open a Pull Request for")
 
     # Create GitHub issue for failed recipes
     if args.create_issues and failed_recipes and args.github_token:
@@ -759,12 +792,13 @@ def main():
         elif args.disable_git_commands:
             logging.info("Skipping issue creation (disabled git commands)")
         else:
-            if override_repo_info is None:
-                override_repo_info = get_override_repo_info(args)
-            issue_url = git.create_issue_for_failed_recipes(
-                git_info=override_repo_info, failed_recipes=failed_recipes
-            )
-            logging.info(f"Created GitHub issue for failed recipes: {issue_url}")
+            with keep_going("GitHub issue"):
+                if override_repo_info is None:
+                    override_repo_info = get_override_repo_info(args)
+                issue_url = git.create_issue_for_failed_recipes(
+                    git_info=override_repo_info, failed_recipes=failed_recipes
+                )
+                logging.info(f"Created GitHub issue for failed recipes: {issue_url}")
 
     # Optionally process reports after running recipes
     if getattr(args, "process_reports", False):
@@ -775,7 +809,11 @@ def main():
         repo_url = None
         repo_path = None
         if override_repo_info is None and not args.disable_git_commands:
-            override_repo_info = get_override_repo_info(args)
+            try:
+                override_repo_info = get_override_repo_info(args)
+            except (OSError, ValueError) as e:
+                # The repo is only used to link each recipe to its file
+                logging.warning(f"Reports will not link to recipe files: {e}")
         if override_repo_info is not None:
             repo_url = override_repo_info.get("override_repo_url")
             repo_path = str(override_repo_info.get("override_repo_path"))
@@ -796,3 +834,7 @@ def main():
         )
         if rc:
             sys.exit(rc)
+
+    if run_failures:
+        logging.error(f"Finished with failures: {', '.join(run_failures)}")
+        sys.exit(1)
