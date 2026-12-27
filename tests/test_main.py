@@ -7,6 +7,7 @@ The recipe name decides what the fake AutoPkg does:
  - any other  runs fine
 """
 
+import plistlib
 import subprocess
 from unittest.mock import MagicMock
 
@@ -144,3 +145,69 @@ class TestPullRequestStep:
         calls.publish.return_value = False
         calls.git.create_pull_request.return_value = None
         assert run("--recipes", "BadTrust.x", "--create-pr").exit_code == 1
+
+
+class TestReportsOnly:
+    def test_existing_reports_need_no_recipes(self, run):
+        for option in ("--reports-zip", "--reports-dir"):
+            calls = run("--process-reports", option, "somewhere")
+            assert calls.exit_code == 0
+            assert calls.ran == []
+            assert calls.reports.called
+            calls.reports.reset_mock()
+
+    def test_reports_work_without_an_overrides_repo(self, run, caplog):
+        calls = run("--recipes", "A.x")
+        calls.repo_info.side_effect = ValueError("No Git repository found")
+        assert run("--process-reports", "--reports-zip", "x.zip").exit_code == 0
+        assert calls.reports.call_args.kwargs["repo_url"] is None
+        assert "Reports will not link to recipe files" in caplog.text
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            [],
+            ["--process-reports"],
+            ["--reports-zip", "x.zip"],
+            ["--recipes", "--process-reports", "--reports-zip", "x.zip"],
+            ["--update-trust-only", "--process-reports", "--reports-zip", "x.zip"],
+        ],
+    )
+    def test_missing_recipes_are_still_an_error(self, run, argv):
+        calls = run(*argv)
+        assert calls.exit_code == 1
+        calls.reports.assert_not_called()
+
+
+def test_readme_report_example(monkeypatch, tmp_path):
+    """The README's "Process a reports zip explicitly" example, for real."""
+    import zipfile
+
+    report = {
+        "failures": [],
+        "summary_results": {
+            "jamfpackageuploader_summary_result": {
+                "data_rows": [{"name": "Foo", "version": "1.0", "pkg_name": "Foo.pkg"}]
+            }
+        },
+    }
+    with zipfile.ZipFile(tmp_path / "autopkg_report-1.zip", "w") as zf:
+        zf.writestr("autopkg_report-1/Foo.upload.plist", plistlib.dumps(report))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AW_RECIPES", raising=False)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "autopkg_wrapper",
+            "--process-reports",
+            "--reports-zip",
+            str(tmp_path / "autopkg_report-1.zip"),
+            "--reports-extract-dir",
+            str(tmp_path / "reports"),
+            "--reports-out-dir",
+            str(tmp_path / "summary"),
+        ],
+    )
+    wrapper.main()
+    summary = (tmp_path / "summary" / "job_summary.md").read_text()
+    assert "| Foo | Foo.upload | Foo.pkg | 1.0 |" in summary
