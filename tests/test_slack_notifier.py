@@ -2,6 +2,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import requests
+
 from autopkg_wrapper.notifier import slack
 
 
@@ -77,3 +79,35 @@ class TestSlackNotifier:
 
         payload = json.loads(post.call_args.kwargs["data"])
         assert "has been uploaded" in payload["attachments"][0]["title"]
+
+
+class TestSendNotifications:
+    def _failing(self, *names):
+        recipes = [DummyRecipe(name) for name in names]
+        for recipe in recipes:
+            recipe.error = True
+        return recipes
+
+    def test_one_refused_message_does_not_stop_the_rest(self):
+        with patch.object(slack.requests, "post") as post:
+            post.side_effect = [
+                SimpleNamespace(status_code=500, text="oops"),
+                SimpleNamespace(status_code=200, text="ok"),
+            ]
+            failed = slack.send_notifications(self._failing("A", "B"), "https://hook")
+        assert post.call_count == 2
+        assert failed == ["A"]
+
+    def test_stops_when_slack_is_out_of_reach(self, caplog):
+        for error in (
+            requests.ConnectionError("https://hook/secret refused"),
+            # Also a ValueError, and its message holds the address too
+            requests.exceptions.MissingSchema("Invalid URL 'hook/secret'"),
+        ):
+            with patch.object(slack.requests, "post", side_effect=error) as post:
+                failed = slack.send_notifications(
+                    self._failing("A", "B"), "https://hook/secret"
+                )
+            assert post.call_count == 1
+            assert failed == ["A", "B"]
+        assert "secret" not in caplog.text
