@@ -26,6 +26,11 @@ def _hide_credentials(text):
     return re.sub(r"//[^/@\s]*@", "//", text)
 
 
+def _log_failure(action, result, level=logging.ERROR):
+    details = _hide_credentials((result.stderr or result.stdout or "").strip())
+    logging.log(level, f"Git could not {action}: {details}")
+
+
 def get_repo_info(override_repo_git_git_dir):
     remote = git_run(
         override_repo_git_git_dir, "config", "--get", "remote.origin.url"
@@ -63,19 +68,40 @@ def get_current_branch(git_info):
 
 
 def create_branch(git_info):
-    new_branch = git_run(
-        git_info["__git_dir"], "checkout", "-b", git_info["override_trust_branch"]
-    )
-
+    """Switch to the trust branch, creating it if it doesn't exist here yet."""
+    branch = git_info["override_trust_branch"]
+    new_branch = git_run(git_info["__git_dir"], "checkout", "-b", branch)
     logging.debug(f"Git Branch: {new_branch}")
+
+    if new_branch.returncode != 0:
+        # The branch can be left over from an earlier run
+        new_branch = git_run(
+            git_info["__git_dir"], git_info["__work_tree"], "checkout", branch
+        )
+        logging.debug(f"Git Checkout: {new_branch}")
+        if new_branch.returncode != 0:
+            _log_failure(f"switch to branch {branch}", new_branch)
     return new_branch
 
 
-def stage_recipe(git_info):
-    add = git_run(git_info["__git_dir"], git_info["__work_tree"], "add", "-u")
+def stage_recipe(git_info, recipe_name=None):
+    """Stage changes to tracked files: one recipe's file, or everything."""
+    paths = []
+    if recipe_name:
+        # Match the file by name in any folder, taking the name itself literally
+        name = re.sub(r"([\\*?\[\]])", r"\\\1", recipe_name)
+        paths = ["--", f":(top,glob)**/{name}.recipe*"]
+    add = git_run(git_info["__git_dir"], git_info["__work_tree"], "add", "-u", *paths)
 
     logging.debug(f"Git Add: {add}")
     return add
+
+
+def has_staged_changes(git_info):
+    diff = git_run(
+        git_info["__git_dir"], git_info["__work_tree"], "diff", "--cached", "--quiet"
+    )
+    return diff.returncode != 0
 
 
 def commit_recipe(git_info, message):
@@ -84,6 +110,8 @@ def commit_recipe(git_info, message):
     )
 
     logging.debug(f"Git Commit: {commit}")
+    if commit.returncode != 0:
+        _log_failure("commit the updated trust info", commit)
     return commit
 
 
@@ -97,7 +125,14 @@ def pull_branch(git_info):
         git_info["override_trust_branch"],
     )
 
-    logging.debug(f"Git Branch: {pull}")
+    logging.debug(f"Git Pull: {pull}")
+    # A new branch isn't on the remote yet, so there is nothing to pull
+    if pull.returncode != 0 and "couldn't find remote ref" not in pull.stderr:
+        _log_failure(
+            f"pull branch {git_info['override_trust_branch']}", pull, logging.WARNING
+        )
+        # Don't leave the repo in the middle of a conflicting rebase
+        git_run(git_info["__git_dir"], git_info["__work_tree"], "rebase", "--abort")
     return pull
 
 
@@ -112,6 +147,8 @@ def push_branch(git_info):
     )
 
     logging.debug(f"Git Push: {push}")
+    if push.returncode != 0:
+        _log_failure(f"push branch {git_info['override_trust_branch']}", push)
     return push
 
 
