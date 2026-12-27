@@ -161,23 +161,28 @@ def get_override_repo_info(args):
     return git_info
 
 
-def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args):
+def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args) -> bool:
+    """Commit one recipe's updated trust info to the trust branch.
+
+    Returns:
+        True if something was committed
+    """
     if getattr(args, "dry_run", False):
         logging.info(
             "Dry run: would update trust info in override repo for %s",
             recipe.identifier,
         )
-        return
+        return False
     logging.debug(f"recipe.verified: {recipe.verified}")
     logging.debug(f"disable_recipe_trust_check: {disable_recipe_trust_check}")
 
     match recipe.verified:
         case True:
             logging.debug("Not updating repo as recipe has been verified")
-            return
+            return False
         case False | None if disable_recipe_trust_check:
             logging.debug("Not updating repo as recipe verification has been disabled")
-            return
+            return False
         case False:
             logging.debug("Updating repo as recipe verification failed")
             current_branch = git.get_current_branch(git_info)
@@ -186,22 +191,74 @@ def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args):
                 logging.info(
                     "Not runing git commands as --disable-git-commands has been set"
                 )
-                return
+                return False
 
             if current_branch != git_info["override_trust_branch"]:
                 logging.debug(
                     f"override_trust_branch: {git_info['override_trust_branch']}"
                 )
-                git.create_branch(git_info)
+                if git.create_branch(git_info).returncode != 0:
+                    # Never commit to whichever branch happens to be checked out
+                    return False
 
-            git.stage_recipe(git_info)
-            git.commit_recipe(
+            git.stage_recipe(git_info, recipe_name=recipe.name)
+            return _commit_staged(
                 git_info, message=f"Updating Trust Info for {recipe.identifier}"
             )
-            git.pull_branch(git_info)
-            git.push_branch(git_info)
 
-            return
+    return False
+
+
+def _commit_staged(git_info, message) -> bool:
+    if not git.has_staged_changes(git_info):
+        logging.debug(f"Nothing staged for commit: {message}")
+        return False
+    return git.commit_recipe(git_info, message=message).returncode == 0
+
+
+def publish_trust_updates(recipe_list, git_info, args) -> bool:
+    """Commit every recipe's updated trust info, then pull and push once.
+
+    Args:
+        recipe_list: All recipes of this run
+        git_info: Details of the overrides repo
+        args: Parsed command-line arguments
+
+    Returns:
+        False if the updates did not reach the remote
+    """
+    failed_trust = [r for r in recipe_list if r.verified is False]
+    if not failed_trust:
+        return True
+
+    trust_branch = git_info["override_trust_branch"]
+    started_on_branch = git.get_current_branch(git_info) == trust_branch
+    committed = [
+        update_recipe_repo(
+            git_info=git_info,
+            recipe=r,
+            disable_recipe_trust_check=args.disable_recipe_trust_check,
+            args=args,
+        )
+        for r in failed_trust
+    ]
+    if git.get_current_branch(git_info) != trust_branch:
+        logging.error("Trust updates were not committed; see the Git error above")
+        return False
+
+    # Other changes to tracked files have always gone along with the trust updates
+    git.stage_recipe(git_info)
+    committed.append(_commit_staged(git_info, message="Updating other changed files"))
+
+    # Someone already on the trust branch may have commits of their own to push
+    if not any(committed) and not started_on_branch:
+        uncommitted = git.has_staged_changes(git_info)
+        if not uncommitted:
+            logging.info("Trust info did not change; nothing to push")
+        return not uncommitted
+
+    git.pull_branch(git_info)
+    return git.push_branch(git_info).returncode == 0
 
 
 def _needs_git_updates(recipe_list) -> bool:
@@ -653,16 +710,9 @@ def main():
             logging.info("Skipping git updates (disabled)")
         else:
             logging.debug("No git updates required; --disable-git-commands is a no-op")
-    else:
-        if override_repo_info is None:
-            override_repo_info = get_override_repo_info(args)
-        for r in recipe_list:
-            update_recipe_repo(
-                git_info=override_repo_info,
-                recipe=r,
-                disable_recipe_trust_check=args.disable_recipe_trust_check,
-                args=args,
-            )
+    elif _needs_git_updates(recipe_list):
+        override_repo_info = get_override_repo_info(args)
+        publish_trust_updates(recipe_list, override_repo_info, args)
 
     # Send notifications serially to simplify rate limiting and ordering
     if args.slack_token:
