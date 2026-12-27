@@ -16,6 +16,7 @@ name = "autopkg-wrapper"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "certifi" },
     { name = "idna" },
     { name = "jamf-pro-sdk" },
     { name = "pygithub" },
@@ -34,13 +35,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "certifi", specifier = ">=2026.10.19" },
     { name = "idna" },
     { name = "jamf-pro-sdk" },
     { name = "pygithub" },
     { name = "requests" },
     { name = "ruamel-yaml" },
     { name = "toml" },
-    { name = "urllib3", specifier = ">=2.5.0" },
+    { name = "urllib3", specifier = ">=2.8.1" },
 ]
 
 [package.metadata.requires-dev]

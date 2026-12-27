@@ -7,13 +7,14 @@ requires-python = "~=3.14.0"
 license = "BSD-3-Clause"
 authors = [{ name = "James Smith", email = "james@smithjw.me" }]
 dependencies = [
+  "certifi>=2026.10.19",  # First good release without the compromised eMudhra root
   "idna",
   "jamf-pro-sdk",
   "pygithub",
   "requests",
   "ruamel-yaml",
   "toml",
-  "urllib3>=2.5.0",  # Minimum version for security fixes (CVE-2025-50181, CVE-2025-50182)
+  "urllib3>=2.8.1",  # Minimum version for security fixes (CVE-2026-97687 to -97689, CVE-2026-141412 to -141415)
 ]
 
 [project.urls]
