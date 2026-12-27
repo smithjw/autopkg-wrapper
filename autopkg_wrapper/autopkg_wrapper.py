@@ -134,7 +134,8 @@ def get_override_repo_info(args):
                 )
 
         logging.debug(f"autopkg prefs path: {autopkg_prefs_path}")
-        logging.debug(f"autopkg prefs: {autopkg_prefs}")
+        # Only log the names: prefs often hold passwords and API tokens
+        logging.debug(f"autopkg prefs keys: {sorted(autopkg_prefs)}")
         recipe_override_dirs = Path(autopkg_prefs["RECIPE_OVERRIDE_DIRS"]).resolve()
 
     if Path(recipe_override_dirs / ".git").is_dir():
@@ -157,11 +158,12 @@ def get_override_repo_info(args):
         "__work_tree": override_repo_git_work_tree,
         "__git_dir": override_repo_git_git_dir,
         "override_trust_branch": args.branch_name,
-        "github_token": args.github_token,
         "create_pr": args.create_pr,
     }
-
     logging.debug(git_info)
+
+    # Added last, to keep it out of the log
+    git_info["github_token"] = args.github_token
     return git_info
 
 
