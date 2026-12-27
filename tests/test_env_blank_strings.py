@@ -3,6 +3,8 @@
 import os
 from unittest.mock import patch
 
+import pytest
+
 from autopkg_wrapper.utils.args import getenv_with_default, setup_args
 
 
@@ -92,3 +94,91 @@ class TestArgsWithBlankEnvVars:
         ):
             args = setup_args()
             assert args.concurrency == 5
+
+    def test_blank_paths_and_branch_use_defaults(self):
+        """Blank path variables must not turn into the current directory."""
+        blank = {
+            "AW_RECIPE_FILE": "",
+            "AW_OVERRIDES_REPO_PATH": "",
+            "AW_AUTOPKG_PREFS_FILE": "",
+            "AW_TRUST_BRANCH": "",
+        }
+        with (
+            patch.dict(os.environ, blank, clear=True),
+            patch("sys.argv", ["autopkg_wrapper", "--recipes", "test.recipe"]),
+        ):
+            args = setup_args()
+        assert args.recipe_file is None
+        assert args.overrides_repo_path is None
+        assert args.autopkg_prefs is None
+        assert args.branch_name.startswith("fix/update_trust_information/")
+
+
+class TestCreatePrEnvVar:
+    """AW_CREATE_PR follows the same yes/no values as AW_DEBUG."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("false", False),
+            ("0", False),
+            ("No", False),
+            ("", False),
+            ("true", True),
+            ("1", True),
+            # Any other value has always switched it on
+            ("on", True),
+        ],
+    )
+    def test_value(self, value, expected):
+        with (
+            patch.dict(os.environ, {"AW_CREATE_PR": value}, clear=True),
+            patch("sys.argv", ["autopkg_wrapper"]),
+        ):
+            assert setup_args().create_pr is expected
+
+
+class TestRecipeSourcePrecedence:
+    """A recipe option on the command line wins over the environment."""
+
+    def _setup(self, tmp_path, argv, env):
+        flag_file = tmp_path / "flag.txt"
+        env_file = tmp_path / "env.txt"
+        flag_file.write_text("FromFlagFile.download\n")
+        env_file.write_text("FromEnvFile.download\n")
+        paths = {"FLAG_FILE": str(flag_file), "ENV_FILE": str(env_file)}
+        env = {k: paths.get(v, v) for k, v in env.items()}
+        argv = [paths.get(a, a) for a in argv]
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("sys.argv", ["autopkg_wrapper", *argv]),
+        ):
+            return setup_args()
+
+    def test_recipe_file_flag_beats_recipes_env(self, tmp_path):
+        args = self._setup(
+            tmp_path,
+            ["--recipe-file", "FLAG_FILE"],
+            {"AW_RECIPES": "FromEnv.download", "AW_RECIPE_FILE": "ENV_FILE"},
+        )
+        assert args.recipes is None
+        assert args.recipe_file.name == "flag.txt"
+
+    def test_recipes_flag_beats_env(self, tmp_path):
+        args = self._setup(
+            tmp_path, ["--recipes", "Flag.download"], {"AW_RECIPES": "Env.download"}
+        )
+        assert args.recipes == ["Flag.download"]
+
+    def test_env_vars_still_apply_without_flags(self, tmp_path):
+        args = self._setup(
+            tmp_path, [], {"AW_RECIPES": "Env.download", "AW_RECIPE_FILE": "ENV_FILE"}
+        )
+        assert args.recipes == "Env.download"
+        assert args.recipe_file.name == "env.txt"
+
+    def test_missing_env_recipe_file_is_a_usage_error(self, tmp_path, capsys):
+        with pytest.raises(SystemExit) as exc:
+            self._setup(tmp_path, [], {"AW_RECIPE_FILE": "/does/not/exist.txt"})
+        assert exc.value.code == 2
+        assert "argument --recipe-file" in capsys.readouterr().err
