@@ -691,6 +691,8 @@ def main():
                     if r.error or r.results.get("failed"):
                         failed_recipes.append(r)
 
+    trust_updates_pushed = True
+
     # Apply git updates serially to avoid branch/commit conflicts when
     # concurrency > 1.
     #
@@ -712,7 +714,9 @@ def main():
             logging.debug("No git updates required; --disable-git-commands is a no-op")
     elif _needs_git_updates(recipe_list):
         override_repo_info = get_override_repo_info(args)
-        publish_trust_updates(recipe_list, override_repo_info, args)
+        trust_updates_pushed = publish_trust_updates(
+            recipe_list, override_repo_info, args
+        )
 
     # Send notifications serially to simplify rate limiting and ordering
     if args.slack_token:
@@ -739,7 +743,14 @@ def main():
             pr_url = git.create_pull_request(
                 git_info=override_repo_info, recipe=rep_recipe
             )
-            logging.info(f"Created Pull Request for trust info updates: {pr_url}")
+            if pr_url:
+                logging.info(f"Created Pull Request for trust info updates: {pr_url}")
+            elif not trust_updates_pushed:
+                raise RuntimeError(
+                    "No pull request opened because the trust updates were not pushed"
+                )
+            else:
+                logging.info("No trust updates to open a Pull Request for")
 
     # Create GitHub issue for failed recipes
     if args.create_issues and failed_recipes and args.github_token:
