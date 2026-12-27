@@ -5,17 +5,20 @@ import plistlib
 import re
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 
 def find_report_dirs(base_path: str) -> list[str]:
     if not os.path.exists(base_path):
         return []
-    dirs = [
-        os.path.join(root, d)
-        for root, subdirs, _files in os.walk(base_path)
-        for d in subdirs
-        if d.startswith("autopkg_report-")
-    ]
+    dirs = []
+    for root, subdirs, _files in os.walk(base_path):
+        dirs += [
+            os.path.join(root, d) for d in subdirs if d.startswith("autopkg_report-")
+        ]
+        # Each report folder is read with everything in it, so a report folder inside
+        # another one would be counted twice
+        subdirs[:] = [d for d in subdirs if not d.startswith("autopkg_report-")]
     if not dirs:
         try:
             has_files = any(
@@ -89,7 +92,10 @@ def _build_recipe_link_map(
         recipe_base = path.name
         recipe_name = recipe_base.split(".recipe", 1)[0]
         if recipe_name not in recipe_link_map:
-            recipe_link_map[recipe_name] = f"{repo_url}/blob/{repo_branch}/{rel}"
+            # Recipe names often hold spaces, which would break a Markdown link
+            recipe_link_map[recipe_name] = (
+                f"{repo_url}/blob/{quote(repo_branch)}/{quote(rel)}"
+            )
     return recipe_link_map
 
 
@@ -178,10 +184,10 @@ def parse_plist_file(
         handled_keys.add("jamfpackageuploader_summary_result")
         rows = jpu.get("data_rows") or []
         for row in rows:
-            name = (row.get("name") or row.get("pkg_display_name") or "-").strip()
-            version = (row.get("version") or "-").strip()
+            name = str(row.get("name") or row.get("pkg_display_name") or "-").strip()
+            version = str(row.get("version") or "-").strip()
             uploads.append({"name": name, "version": version})
-            pkg_name = (
+            pkg_name = str(
                 row.get("pkg_name") or row.get("pkg_display_name") or "-"
             ).strip()
             upload_rows.append(
@@ -252,7 +258,7 @@ def parse_plist_file(
 
     for fail in failures:
         if isinstance(fail, dict):
-            msg = fail.get("message") or json.dumps(fail)
+            msg = str(fail.get("message") or json.dumps(fail, default=str))
             rec = fail.get("recipe") or recipe_name
         else:
             msg = str(fail)
@@ -328,8 +334,9 @@ def aggregate_reports(
                                         str(e.get("message") or json.dumps(e))
                                     ),
                                 }
-                                for e in errors
                                 if isinstance(e, dict)
+                                else _error_row(e)
+                                for e in errors
                             ]
                         if isinstance(recipes, int):
                             summary["recipes"] += recipes
@@ -338,8 +345,16 @@ def aggregate_reports(
                     summary["uploads"] += data.get("uploads", [])
                     summary["policies"] += data.get("policies", [])
                     summary["errors"] += data.get("errors", [])
+                    summary["error_rows"] += [
+                        _error_row(e) for e in data.get("errors", [])
+                    ]
 
     return summary
+
+
+def _error_row(message) -> dict[str, str]:
+    """Table row for an error that doesn't say which recipe it belongs to."""
+    return {"recipe_name": "-", "error_type": _classify_error_simple(str(message))}
 
 
 # ---------- Rendering ----------
@@ -362,8 +377,8 @@ def _aggregate_for_display(
     uploads_by_app: dict[str, set] = {}
     for u in uploads:
         if isinstance(u, dict):
-            name = (u.get("name") or "-").strip()
-            ver = (u.get("version") or "-").strip()
+            name = str(u.get("name") or "-").strip()
+            ver = str(u.get("version") or "-").strip()
         else:
             name = str(u).strip()
             ver = "-"
@@ -374,8 +389,8 @@ def _aggregate_for_display(
     policies_by_name: dict[str, set] = {}
     for p in policies:
         if isinstance(p, dict):
-            name = (p.get("name") or "-").strip()
-            action = (p.get("action") or "-").strip()
+            name = str(p.get("name") or "-").strip()
+            action = str(p.get("action") or "-").strip()
         else:
             name = str(p).strip()
             action = "-"
@@ -397,6 +412,13 @@ def _aggregate_for_display(
         error_categories[cat] = error_categories.get(cat, 0) + 1
 
     return uploads_by_app, policies_by_name, error_categories
+
+
+def _cell(value, url: str | None = None) -> str:
+    """Format a Markdown table cell, as a link if there is a URL."""
+    # A pipe or a line break in a name would split the table
+    text = " ".join(str(value).split()).replace("|", "\\|")
+    return f"[{text}]({url})" if url else text
 
 
 def render_job_summary(summary: dict, environment: str, run_date: str) -> str:
@@ -437,17 +459,13 @@ def render_job_summary(summary: dict, environment: str, run_date: str) -> str:
         for row in sorted(
             summary["upload_rows"], key=lambda r: str(r.get("recipe_name", "")).lower()
         ):
-            pkg = row.get("package", "-")
-            pkg_url = row.get("package_url")
-            pkg_cell = f"[{pkg}]({pkg_url})" if pkg_url else pkg
             recipe_identifier = row.get("recipe_identifier", "-")
             recipe_name = _display_recipe_name(str(recipe_identifier))
-            recipe_url = row.get("recipe_url")
-            recipe_cell = (
-                f"[{recipe_name}]({recipe_url})" if recipe_url else recipe_name
-            )
             lines.append(
-                f"| {recipe_cell} | {recipe_identifier} | {pkg_cell} | {row.get('version', '-')} |"
+                f"| {_cell(recipe_name, row.get('recipe_url'))} "
+                f"| {_cell(recipe_identifier)} "
+                f"| {_cell(row.get('package', '-'), row.get('package_url'))} "
+                f"| {_cell(row.get('version', '-'))} |"
             )
         lines.append("")
     else:
@@ -464,14 +482,11 @@ def render_job_summary(summary: dict, environment: str, run_date: str) -> str:
         ):
             recipe_identifier = row.get("recipe_identifier", "-")
             recipe_name = _display_recipe_name(str(recipe_identifier))
-            recipe_url = row.get("recipe_url")
-            recipe_cell = (
-                f"[{recipe_name}]({recipe_url})" if recipe_url else recipe_name
+            lines.append(
+                f"| {_cell(recipe_name, row.get('recipe_url'))} "
+                f"| {_cell(recipe_identifier)} "
+                f"| {_cell(row.get('policy', '-'), row.get('policy_url'))} |"
             )
-            policy = row.get("policy", "-")
-            policy_url = row.get("policy_url")
-            policy_cell = f"[{policy}]({policy_url})" if policy_url else policy
-            lines.append(f"| {recipe_cell} | {recipe_identifier} | {policy_cell} |")
         lines.append("")
 
     if total_errors:
@@ -481,7 +496,7 @@ def render_job_summary(summary: dict, environment: str, run_date: str) -> str:
         lines.append("| --- | --- |")
         for row in summary.get("error_rows", []):
             lines.append(
-                f"| {row.get('recipe_name', '-')} | {row.get('error_type', 'other')} |"
+                f"| {_cell(row.get('recipe_name', '-'))} | {row.get('error_type', 'other')} |"
             )
         lines.append("")
 
@@ -512,7 +527,7 @@ def render_issue_body(summary: dict, environment: str, run_date: str) -> str:
     lines.append("| --- | --- |")
     for row in summary.get("error_rows", []):
         lines.append(
-            f"| {row.get('recipe_name', '-')} | {row.get('error_type', 'other')} |"
+            f"| {_cell(row.get('recipe_name', '-'))} | {row.get('error_type', 'other')} |"
         )
 
     lines.append("")
@@ -600,6 +615,26 @@ def _normalize_host(url: str) -> str:
     return h.rstrip("/")
 
 
+def _jamf_web_url(jss_url: str) -> str:
+    """The Jamf Pro address to put in front of a page's path."""
+    url = jss_url.strip().rstrip("/")
+    return url if "://" in url else f"https://{url}"
+
+
+def _jamf_client(jss_url: str, client_id: str, client_secret: str):
+    from jamf_pro_sdk import (  # type: ignore
+        ApiClientCredentialsProvider,
+        JamfProClient,
+    )
+
+    # The SDK takes the port on its own (https://jamf.example.com:8443)
+    host, _, port = _normalize_host(jss_url).partition(":")
+    options = {"port": int(port)} if port.isdigit() else {}
+    return JamfProClient(
+        host, ApiClientCredentialsProvider(client_id, client_secret), **options
+    )
+
+
 def build_pkg_map(
     jss_url: str,
     client_id: str,
@@ -608,15 +643,7 @@ def build_pkg_map(
 ) -> dict[str, str]:
     pkg_map: dict[str, str] = {}
     try:
-        from jamf_pro_sdk import (  # type: ignore
-            ApiClientCredentialsProvider,
-            JamfProClient,
-        )
-
-        client = JamfProClient(
-            _normalize_host(jss_url),
-            ApiClientCredentialsProvider(client_id, client_secret),
-        )
+        client = _jamf_client(jss_url, client_id, client_secret)
         packages = client.pro_api.get_packages_v1()
         for p in _coerce_jamf_items(packages):
             try:
@@ -627,7 +654,7 @@ def build_pkg_map(
                 continue
             if not name or not pid:
                 continue
-            url = f"{jss_url}/view/settings/computer-management/packages/{pid}"
+            url = f"{_jamf_web_url(jss_url)}/view/settings/computer-management/packages/{pid}"
             if name not in pkg_map:
                 pkg_map[name] = url
     except Exception as e:  # noqa: F841
@@ -646,15 +673,7 @@ def build_policy_map(
 ) -> dict[str, str]:
     policy_map: dict[str, str] = {}
     try:
-        from jamf_pro_sdk import (  # type: ignore
-            ApiClientCredentialsProvider,
-            JamfProClient,
-        )
-
-        client = JamfProClient(
-            _normalize_host(jss_url),
-            ApiClientCredentialsProvider(client_id, client_secret),
-        )
+        client = _jamf_client(jss_url, client_id, client_secret)
         if not hasattr(client, "classic_api_request"):
             raise AttributeError("Jamf SDK has no classic API request method")
         resp = client.classic_api_request(
@@ -674,7 +693,7 @@ def build_policy_map(
                 continue
             if not name or not pid:
                 continue
-            url = f"{jss_url}/policies.html?id={pid}"
+            url = f"{_jamf_web_url(jss_url)}/policies.html?id={pid}"
             if name not in policy_map:
                 policy_map[name] = url
     except Exception as e:  # noqa: F841
