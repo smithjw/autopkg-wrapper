@@ -13,7 +13,7 @@ on:
         required: false
 
 env:
-  PYTHON_VERSION: 3.12.1
+  PYTHON_VERSION: "3.14"
   AUTOPKG_OVERRIDES_REPO: 'autopkg-overrides'
   AUTOPKG_REPOS_DIR: 'autopkg-repos'
   AUTOPKG_CACHE_DIR: 'autopkg-cache'
@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout host repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ${{ env.AUTOPKG_OVERRIDES_REPO }}
 
@@ -56,7 +56,7 @@ jobs:
           echo "repo_list_sha=$REPO_LIST_SHA" >> $GITHUB_OUTPUT
 
       - name: Cache autopkg repos
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           enableCrossOsArchive: true
           path: ${{ env.AUTOPKG_REPOS_DIR }}
@@ -85,16 +85,16 @@ jobs:
 
   run_autopkg_recipes:
     name: Running autopkg recipes
-    runs-on: macos-13
+    runs-on: macos-15
     needs: [cache_autopkg_recipe_repos]
 
     steps:
       - name: Checkout host repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ${{ env.AUTOPKG_OVERRIDES_REPO }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
@@ -107,7 +107,7 @@ jobs:
           pip install -r "$AUTOPKG_OVERRIDES_REPO/requirements.txt"
 
       - name: Cache autopkg repos
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           enableCrossOsArchive: true
           path: ${{ env.AUTOPKG_REPOS_DIR }}
@@ -117,7 +117,7 @@ jobs:
             cache-autopkg-repos-
 
       - name: Cache autopkg packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           enableCrossOsArchive: true
           path: ${{ env.AUTOPKG_CACHE_DIR }}
@@ -145,7 +145,7 @@ jobs:
           echo "Contents of AUTOPKG_REPOS_DIR: $AUTOPKG_REPOS_DIR"
           ls -la "$AUTOPKG_REPOS_DIR"
 
-      - uses: robinraju/release-downloader@efa4cd07bd0195e6cc65e9e30c251b49ce4d3e51 # v1.8
+      - uses: robinraju/release-downloader@28fc21f50d76778e7023361aa1f863e717d3d56f # v1.13
         with:
           repository: 'autopkg/autopkg'
           latest: true
