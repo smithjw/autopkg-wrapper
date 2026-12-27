@@ -3,6 +3,7 @@ import glob as glob_module
 import json
 import logging
 import plistlib
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -227,6 +228,30 @@ def _needs_git_updates(recipe_list) -> bool:
     return any(r.updated is True or r.verified is False for r in recipe_list)
 
 
+def split_recipe_string(recipes: str) -> list[str]:
+    """Split a recipe string, usually from AW_RECIPES, into recipes and patterns.
+
+    Commas and line breaks separate recipes when there is a comma, otherwise any
+    whitespace does. A pattern that matches files as it stands is kept whole, because
+    its path may hold a space or a comma.
+    """
+
+    def matches_files(pattern: str) -> bool:
+        return has_glob_pattern(pattern) and bool(
+            glob_module.glob(pattern, recursive=True)
+        )
+
+    if matches_files(recipes):
+        return [recipes]
+    if "," in recipes:
+        return re.split(r"[,\n]", recipes)
+
+    parts = recipes.split()
+    if has_glob_pattern(recipes) and not any(matches_files(part) for part in parts):
+        return [recipes]
+    return parts
+
+
 def parse_recipe_list(recipes, recipe_file, post_processors, args):
     """Parse recipe inputs into a common list of recipe names.
 
@@ -254,39 +279,20 @@ def parse_recipe_list(recipes, recipe_file, post_processors, args):
             with open(recipe_file) as f:
                 recipe_list = f.read().splitlines()
     if recipes:
-        if isinstance(recipes, list):
-            # Check if any item in the list is a glob pattern
-            glob_recipes = []
-            non_glob_recipes = []
+        if isinstance(recipes, str):
+            recipes = split_recipe_string(recipes)
 
-            for recipe in recipes:
-                if has_glob_pattern(recipe):
-                    # Discover recipes using glob pattern
-                    discovered = discover_recipes_from_glob(recipe)
-                    glob_recipes.extend(discovered)
-                else:
-                    non_glob_recipes.append(recipe)
-
-            # Combine non-glob and glob-discovered recipes
-            recipe_list = non_glob_recipes + glob_recipes
-
-        elif isinstance(recipes, str):
-            # Check if the string contains glob patterns
-            if has_glob_pattern(recipes):
-                # Single glob pattern string
-                recipe_list = discover_recipes_from_glob(recipes)
-            elif recipes.find(",") != -1:
-                # Assuming recipes separated by commas
-                recipe_list = [
-                    recipe.strip() for recipe in recipes.split(",") if recipe
-                ]
-            else:
-                # Assuming recipes separated by space
-                recipe_list = [
-                    recipe.strip() for recipe in recipes.split(" ") if recipe
-                ]
+        # Named recipes come first, then the ones found by each pattern
+        recipe_list = [r for r in recipes if not has_glob_pattern(r)]
+        for pattern in filter(has_glob_pattern, recipes):
+            recipe_list.extend(discover_recipes_from_glob(pattern.strip()))
 
     if recipe_list is None:
+        if recipe_file:
+            logging.error(
+                f"No recipes read from {recipe_file}. "
+                "Recipe lists can be .json, .yaml, .yml or .txt files."
+            )
         logging.error(
             """Please provide recipes to run via the following methods:
     --recipes recipe_one.download recipe_two.download
@@ -296,13 +302,19 @@ def parse_recipe_list(recipes, recipe_file, post_processors, args):
         )
         sys.exit(1)
 
+    # Drop blank entries, such as an empty line in a recipe list
+    recipe_list = [
+        name.strip() for name in map(str, filter(None, recipe_list)) if name.strip()
+    ]
+
+    # Normalize all recipe identifiers (strip paths and extensions). This has to come
+    # before ordering, so that a dot in a folder name isn't read as a recipe type.
+    recipe_list = [normalize_recipe_identifier(name) for name in recipe_list]
+
     if args.recipe_processing_order:
         recipe_list = order_recipe_list(
             recipe_list=recipe_list, order=args.recipe_processing_order
         )
-
-    # Normalize all recipe identifiers (strip paths and extensions)
-    recipe_list = [normalize_recipe_identifier(name) for name in recipe_list]
 
     logging.info(f"Processing {len(recipe_list)} recipes.")
     recipe_map = [Recipe(name, post_processors=post_processors) for name in recipe_list]
