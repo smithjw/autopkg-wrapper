@@ -21,6 +21,11 @@ def git_run(*args):
     return subprocess.run(["git"] + list(args), text=True, capture_output=True)
 
 
+def _hide_credentials(text):
+    """Remove credentials from any URL in the text (https://user:token@host/...)."""
+    return re.sub(r"//[^/@\s]*@", "//", text)
+
+
 def get_repo_info(override_repo_git_git_dir):
     remote = git_run(
         override_repo_git_git_dir, "config", "--get", "remote.origin.url"
@@ -30,13 +35,14 @@ def get_repo_info(override_repo_git_git_dir):
     # - https://github.com/<owner>/<repo>.git
     # - git@github.com:<owner>/<repo>.git
     # - ssh://git@github.com/<owner>/<repo>.git
+    # with or without the .git and a trailing slash
     m = re.search(
-        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^\s/]+?)(?:\.git)?$",
+        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^\s/]+?)(?:\.git)?/?$",
         remote,
         flags=re.IGNORECASE,
     )
     if not m:
-        raise ValueError(f"Unsupported Git remote URL: {remote}")
+        raise ValueError(f"Unsupported Git remote URL: {_hide_credentials(remote)}")
 
     owner = m.group("owner")
     repo = m.group("repo")

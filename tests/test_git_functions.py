@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from autopkg_wrapper.utils import git_functions as gf
 
 
@@ -34,6 +36,23 @@ class TestGitFunctions:
 
         assert url == "https://github.com/Example-Org/Example-Repo"
         assert ref == "Example-Org/Example-Repo"
+
+    def test_get_repo_info_accepts_trailing_slash(self):
+        with patch.object(gf, "git_run") as git_run:
+            git_run.return_value = SimpleNamespace(stdout="https://github.com/o/r/\n")
+            assert gf.get_repo_info("--git-dir=/tmp/repo/.git") == (
+                "https://github.com/o/r",
+                "o/r",
+            )
+
+    def test_get_repo_info_error_hides_credentials(self):
+        with patch.object(gf, "git_run") as git_run:
+            git_run.return_value = SimpleNamespace(
+                stdout="https://user:secret@git.example.com/o/r.git\n"
+            )
+            with pytest.raises(ValueError, match="git.example.com") as exc:
+                gf.get_repo_info("--git-dir=/tmp/repo/.git")
+        assert "secret" not in str(exc.value)
 
     def test_create_issue_for_failed_recipes_none_when_empty(self):
         git_info = {
