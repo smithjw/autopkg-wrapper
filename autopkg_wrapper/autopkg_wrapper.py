@@ -588,6 +588,21 @@ def update_trust_only_workflow(recipe_list, args):
     return updated_recipes, skipped_recipes, failed_recipes
 
 
+def _is_report_only_run(args) -> bool:
+    """Whether to process existing reports without running any recipes.
+
+    Only when reports were named explicitly. A plain --process-reports with no recipes
+    stays an error, so a recipe list that is empty by accident doesn't go unnoticed.
+    """
+    return bool(
+        args.process_reports
+        and (args.reports_zip or args.reports_dir)
+        and args.recipes is None
+        and args.recipe_file is None
+        and not args.update_trust_only
+    )
+
+
 def main():
     args = setup_args()
     setup_logger(args.debug if args.debug else False)
@@ -596,12 +611,16 @@ def main():
     override_repo_info = None
 
     post_processors_list = parse_post_processors(post_processors=args.post_processors)
-    recipe_list = parse_recipe_list(
-        recipes=args.recipes,
-        recipe_file=args.recipe_file,
-        post_processors=post_processors_list,
-        args=args,
-    )
+    if _is_report_only_run(args):
+        logging.info("No recipes given; only processing the existing reports")
+        recipe_list = []
+    else:
+        recipe_list = parse_recipe_list(
+            recipes=args.recipes,
+            recipe_file=args.recipe_file,
+            post_processors=post_processors_list,
+            args=args,
+        )
 
     # Branch into trust-only workflow if --update-trust-only is set
     if getattr(args, "update_trust_only", False):
