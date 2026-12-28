@@ -213,9 +213,21 @@ class Recipe:
             + post_processor_options
         )
 
-    def _record_failure(self, message: str):
+    def _report_traceback(self, report: Path) -> str:
+        """Get the traceback AutoPkg saved for a failed run, if there is one."""
+        try:
+            failures = self._parse_report(report)["failed"]
+            return str(failures[0].get("traceback") or "").strip() if failures else ""
+        except Exception as e:  # AutoPkg can stop before it writes a full report
+            logging.debug(f"No traceback in the report for {self.identifier}: {e}")
+            return ""
+
+    def _record_failure(self, message: str, traceback: str = ""):
+        failure = {"message": message}
+        if traceback:
+            failure["traceback"] = traceback
         self.error = True
-        self.results["failed"] = [{"message": message}]
+        self.results["failed"] = [failure]
         self.results["imported"] = ""
 
     def run(self, args):
@@ -248,7 +260,8 @@ class Recipe:
                 )
             else:
                 self._record_failure(
-                    stderr or f"AutoPkg exited with code {result.returncode}"
+                    stderr or f"AutoPkg exited with code {result.returncode}",
+                    traceback=self._report_traceback(report),
                 )
         except Exception as e:  # pylint: disable=broad-exception-caught
             logging.error(f"Recipe run failed: {e}")
