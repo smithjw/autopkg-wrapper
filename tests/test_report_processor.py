@@ -3,6 +3,8 @@ import os
 import plistlib
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from autopkg_wrapper.utils import report_processor as rp
 
@@ -252,6 +254,90 @@ class TestReportProcessor:
         assert summary["recipes"] >= 1
         assert any(u.get("name") == "Foo" for u in summary["uploads"])
         assert any(u.get("name") == "Bar" for u in summary["uploads"])
+
+
+class TestAwkwardReports:
+    """Values a real report can hold that used to stop or garble the summary."""
+
+    def _summary(self, tmp_path, files, **kwargs):
+        repdir = tmp_path / "autopkg_report-1"
+        repdir.mkdir(parents=True)
+        for name, content in files.items():
+            if isinstance(content, dict):
+                content = plistlib.dumps(content)
+            path = repdir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        summary = rp.aggregate_reports(str(tmp_path), **kwargs)
+        return summary, rp.render_job_summary(summary, "", "")
+
+    def _upload(self, **row):
+        rows = {"data_rows": [row]}
+        return {
+            "failures": [],
+            "summary_results": {"jamfpackageuploader_summary_result": rows},
+        }
+
+    def test_version_that_is_a_number(self, tmp_path):
+        report = self._upload(name="Foo", version=5, pkg_name="Foo.pkg")
+        _, text = self._summary(tmp_path, {"Foo.upload.plist": report})
+        assert "| Foo | Foo.upload | Foo.pkg | 5 |" in text
+
+    def test_pipe_in_a_name_stays_in_its_cell(self, tmp_path):
+        report = self._upload(name="Foo", version="5", pkg_name="Foo | Bar.pkg")
+        _, text = self._summary(tmp_path, {"Foo.upload.plist": report})
+        assert "| Foo | Foo.upload | Foo \\| Bar.pkg | 5 |" in text
+
+    def test_every_counted_error_has_a_row(self, tmp_path):
+        files = {
+            "out.txt": b"ERROR: download went wrong\n",
+            "extra.json": b'{"errors": ["trust problem"]}',
+        }
+        _, text = self._summary(tmp_path, files)
+        assert "| Errors | 2 |" in text
+        assert "| - | download |" in text
+        assert "| - | trust |" in text
+
+    def test_report_folder_inside_a_report_folder_counts_once(self, tmp_path):
+        report = self._upload(name="Foo", version="5", pkg_name="Foo.pkg")
+        summary, _ = self._summary(
+            tmp_path, {"autopkg_report-2/Foo.upload.plist": report}
+        )
+        assert summary["recipes"] == 1
+
+    def test_link_to_a_recipe_with_a_space(self, tmp_path):
+        (tmp_path / "Google Chrome.download.recipe").touch()
+        links = rp._build_recipe_link_map(
+            str(tmp_path), "https://github.com/o/r", "fix/trust"
+        )
+        assert links["Google Chrome.download"] == (
+            "https://github.com/o/r/blob/fix/trust/Google%20Chrome.download.recipe"
+        )
+
+
+class TestJamfAddress:
+    def _lookup(self, monkeypatch, url):
+        class FakeSdk:
+            ApiClientCredentialsProvider = MagicMock()
+            JamfProClient = MagicMock()
+
+        monkeypatch.setitem(sys.modules, "jamf_pro_sdk", FakeSdk)
+        get_packages = FakeSdk.JamfProClient.return_value.pro_api.get_packages_v1
+        get_packages.return_value = [SimpleNamespace(packageName="Foo.pkg", id="5")]
+        link = rp.build_pkg_map(url, "id", "secret", errors=[])["Foo.pkg"]
+        client_args = FakeSdk.JamfProClient.call_args
+        return link, client_args.args[0], client_args.kwargs
+
+    def test_port(self, monkeypatch):
+        link, host, options = self._lookup(monkeypatch, "https://jamf.example.com:8443")
+        assert (host, options) == ("jamf.example.com", {"port": 8443})
+        assert link.startswith("https://jamf.example.com:8443/view/")
+
+    def test_plain_host_and_trailing_slash(self, monkeypatch):
+        for url in ("https://x.example.com", "https://x.example.com/", "x.example.com"):
+            link, host, options = self._lookup(monkeypatch, url)
+            assert (host, options) == ("x.example.com", {})
+            assert link.startswith("https://x.example.com/view/")
 
 
 class TestProcessReportsZeroCase:

@@ -3,6 +3,31 @@ import logging
 
 import requests
 
+# Seconds to wait for Slack to connect or answer
+TIMEOUT = 30
+
+
+def send_notifications(recipes, token) -> list[str]:
+    """Send a notification for each recipe that needs one.
+
+    Returns:
+        Identifiers of the recipes whose notification could not be sent
+    """
+    failed = []
+    for index, recipe in enumerate(recipes):
+        try:
+            send_notification(recipe=recipe, token=token)
+        except requests.RequestException as e:
+            # The full error holds the webhook address, which is a secret. Slack is out
+            # of reach, so don't wait for a timeout on every other recipe.
+            logging.error(f"Could not reach Slack: {type(e).__name__}")
+            failed.extend(r.identifier for r in recipes[index:])
+            break
+        except ValueError as e:
+            logging.error(f"Slack notification for {recipe.identifier} failed: {e}")
+            failed.append(recipe.identifier)
+    return failed
+
 
 def send_notification(recipe, token):
     logging.debug("Preparing Slack notification")
@@ -40,7 +65,7 @@ def send_notification(recipe, token):
 
             if "No releases found for repo" in task_description:
                 return
-    elif recipe.updated:
+    elif recipe.uploaded:
         task_title = f"{recipe_identifier} has been uploaded to Jamf"
         task_description = f"It's time to test {recipe_identifier}!"
     else:
@@ -67,6 +92,7 @@ def send_notification(recipe, token):
             }
         ),
         headers={"Content-Type": "application/json"},
+        timeout=TIMEOUT,
     )
     if response.status_code != 200:
         raise ValueError(

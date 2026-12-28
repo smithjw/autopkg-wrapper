@@ -7,11 +7,14 @@ and adds appropriate spacing.
 """
 
 import logging
+import re
 from pathlib import Path
 
 try:
     from ruamel.yaml import YAML
     from ruamel.yaml.constructor import DuplicateKeyError
+    from ruamel.yaml.error import YAMLError
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarString
 except ImportError as err:
     raise ImportError(
         "ruamel.yaml is required for recipe tidying. "
@@ -37,7 +40,7 @@ def optimise_autopkg_recipes(recipe: dict) -> dict:
     # Convert to regular dict to avoid OrderedDict issues
     recipe = dict(recipe)
 
-    if "Process" in recipe:
+    if isinstance(recipe.get("Process"), list):
         process = recipe["Process"]
         new_process = []
         for processor in process:
@@ -65,7 +68,7 @@ def optimise_autopkg_recipes(recipe: dict) -> dict:
             new_process.append(new_processor)
         recipe["Process"] = new_process
 
-    if "Input" in recipe:
+    if isinstance(recipe.get("Input"), dict):
         input_dict = dict(recipe["Input"])
         # Reorder Input keys: NAME and SOFTWARE_TITLE first, then others
         keys = list(input_dict.keys())
@@ -82,25 +85,55 @@ def optimise_autopkg_recipes(recipe: dict) -> dict:
 
         recipe["Input"] = {k: input_dict[k] for k in ordered_keys}
 
-    desired_order = [
+    first_keys = [
         "Comment",
         "Description",
         "Identifier",
         "ParentRecipe",
         "MinimumVersion",
-        "Input",
-        "Process",
-        "ParentRecipeTrustInfo",
     ]
-    desired_list = [k for k in desired_order if k in recipe]
+    last_keys = ["Input", "Process", "ParentRecipeTrustInfo"]
+    # Keep any key we don't know about, so tidying never removes data
+    other_keys = [k for k in recipe if k not in first_keys + last_keys]
+    desired_list = [k for k in first_keys + other_keys + last_keys if k in recipe]
     reordered_recipe = {k: recipe[k] for k in desired_list}
     return reordered_recipe
+
+
+def use_literal_blocks(value):
+    """Show double-quoted strings that span several lines as literal blocks.
+
+    A script stored as "line one\\nline two" is much easier to read as a block.
+    Working on the loaded value rather than on the YAML text means the string itself
+    never changes: quotes, tabs, backslashes and the trailing newline all survive.
+
+    Args:
+        value: Any value loaded from a recipe
+
+    Returns:
+        The same value, with suitable strings marked to be written as blocks
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = use_literal_blocks(item)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = use_literal_blocks(item)
+    elif (
+        isinstance(value, DoubleQuotedScalarString)
+        and "\n" in value
+        # Control characters can only be written inside a quoted string
+        and all(char in "\n\t" or char.isprintable() for char in value)
+    ):
+        return LiteralScalarString(value)
+    return value
 
 
 def format_autopkg_recipes(output: str) -> str:
     """Add lines between Input and Process, and between multiple processes.
 
     This aids readability of YAML recipes by adding blank lines in strategic places.
+    Only top-level lines are matched, so the same words inside a value are left alone.
 
     Args:
         output: The YAML string to format
@@ -109,30 +142,17 @@ def format_autopkg_recipes(output: str) -> str:
         Formatted YAML string with improved spacing
     """
     # Add line before specific processors
-    for item in ["Input:", "Process:", "- Processor:", "ParentRecipeTrustInfo:"]:
-        output = output.replace(item, "\n" + item)
+    output = re.sub(
+        r"^(?=(?:Input|Process|- Processor|ParentRecipeTrustInfo):)",
+        "\n",
+        output,
+        flags=re.MULTILINE,
+    )
 
     # Remove line before first process
-    output = output.replace("Process:\n\n-", "Process:\n-")
+    output = output.replace("\nProcess:\n\n-", "\nProcess:\n-")
 
-    recipe = []
-    lines = output.splitlines()
-    for line in lines:
-        # Convert quoted strings with newlines in them to scalars
-        if "\\n" in line:
-            spaces = len(line) - len(line.lstrip()) + 2
-            space = " "
-            line = line.replace(': "', f": |\n{space * spaces}")
-            line = line.replace("\\t", "    ")
-            line = line.replace('\\n"', "")
-            line = line.replace("\\n", f"\n{space * spaces}")
-            line = line.replace('\\"', '"')
-            if line[-1] == '"':
-                line = line[:-1]
-
-        recipe.append(line)
-    recipe.append("")
-    return "\n".join(recipe)
+    return output.rstrip("\n") + "\n"
 
 
 def convert_to_yaml(recipe_dict: dict) -> str:
@@ -165,6 +185,14 @@ def convert_to_yaml(recipe_dict: dict) -> str:
     return stream.getvalue()
 
 
+def has_same_data(first: str, second: str) -> bool:
+    """Whether two YAML documents hold the same data, whatever their key order."""
+    try:
+        return YAML(typ="safe").load(first) == YAML(typ="safe").load(second)
+    except YAMLError:
+        return False
+
+
 def tidy_yaml_recipe(in_path: Path | str, out_path: Path | str | None = None) -> bool:
     """Tidy up AutoPkg YAML recipe file.
 
@@ -183,10 +211,10 @@ def tidy_yaml_recipe(in_path: Path | str, out_path: Path | str | None = None) ->
         return False
 
     try:
-        with open(in_path) as in_file:
-            yaml = YAML()
-            yaml.preserve_quotes = True
-            input_data = yaml.load(in_file)
+        original = in_path.read_text(encoding="utf-8")
+        yaml = YAML()
+        yaml.preserve_quotes = True
+        input_data = yaml.load(original)
     except FileNotFoundError:
         logging.error(f"ERROR: {in_path} not found")
         return False
@@ -199,11 +227,15 @@ def tidy_yaml_recipe(in_path: Path | str, out_path: Path | str | None = None) ->
 
     # Handle conversion of AutoPkg recipes
     if str(in_path).endswith(".recipe.yaml"):
-        input_data = optimise_autopkg_recipes(input_data)
-        output = convert_to_yaml(input_data)
-        output = format_autopkg_recipes(output)
+        tidied_data = use_literal_blocks(optimise_autopkg_recipes(input_data))
+        output = format_autopkg_recipes(convert_to_yaml(tidied_data))
     else:
         output = convert_to_yaml(input_data)
+
+    # Tidying is cosmetic, so never replace a recipe with one that means something else
+    if not has_same_data(original, output):
+        logging.error(f"ERROR: Tidying would change the contents of {in_path}")
+        return False
 
     try:
         with open(out_path, "w", encoding="utf-8") as out_file:

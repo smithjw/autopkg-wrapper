@@ -1,3 +1,4 @@
+import plistlib
 import tempfile
 from pathlib import Path as RealPath
 from types import SimpleNamespace
@@ -99,6 +100,106 @@ class TestAutopkgCommands:
         assert called_cmd[0] == "/custom/autopkg"
         assert called_cmd[1] == "run"
         assert "--report-plist" in called_cmd
+
+    def _run(
+        self,
+        tmp_path,
+        returncode=0,
+        stderr="",
+        debug=False,
+        report=None,
+        **recipe_options,
+    ):
+        r = Recipe("Foo.download", **recipe_options)
+        r.verified = True
+        args = SimpleNamespace(
+            debug=debug,
+            autopkg_prefs=RealPath("/prefs.plist"),
+            autopkg_bin="autopkg",
+            dry_run=False,
+        )
+        with (
+            patch.object(r, "_report_path", return_value=tmp_path / "Foo.plist"),
+            patch("autopkg_wrapper.models.recipe.subprocess.run") as run,
+        ):
+            run.return_value = SimpleNamespace(
+                returncode=returncode, stderr=stderr, stdout=""
+            )
+            if report is not None:
+                # AutoPkg writes the report while it runs
+                run.side_effect = lambda cmd, **_: (
+                    (tmp_path / "Foo.plist").write_bytes(plistlib.dumps(report)),
+                    run.return_value,
+                )[1]
+            r.run(args)
+        return r, run.call_args.args[0]
+
+    def test_upload_to_jamf_is_noticed(self, tmp_path):
+        for key, uploaded in (
+            ("jamfpackageuploader_summary_result", True),
+            ("jamfpolicyuploader_summary_result", True),
+            ("jss_importer_summary_result", True),
+            ("jamfpackagecleaner_summary_result", False),
+            ("dry_run_summary_result", False),
+            ("url_downloader_summary_result", False),
+        ):
+            results = {key: {"data_rows": [{"name": "Foo"}]}}
+            report = {"failures": [], "summary_results": results}
+            r, _ = self._run(tmp_path, report=report)
+            assert r.uploaded is uploaded, key
+            # Only trust updates count as "updated"; those lead to Git commits
+            assert r.updated is False
+
+    def test_run_with_nothing_new_uploads_nothing(self, tmp_path):
+        r, _ = self._run(tmp_path, report={"failures": [], "summary_results": {}})
+        assert r.error is False
+        assert r.uploaded is False
+
+    def test_failed_run_is_not_an_upload(self, tmp_path):
+        results = {"jamfpackageuploader_summary_result": {"data_rows": []}}
+        report = {"failures": [{"message": "x"}], "summary_results": results}
+        r, _ = self._run(tmp_path, returncode=70, report=report)
+        assert r.error is True
+        assert r.uploaded is False
+
+    def test_run_command_options_and_order(self, tmp_path):
+        _, cmd = self._run(tmp_path, debug=True, post_processors=["x/One", "x/Two"])
+        assert cmd == [
+            "autopkg",
+            "run",
+            "Foo.download",
+            "--report-plist",
+            tmp_path / "Foo.plist",
+            "-vvvv",
+            "--prefs",
+            "/prefs.plist",
+            "--post",
+            "x/One",
+            "--post",
+            "x/Two",
+        ]
+
+    def test_failed_run_keeps_autopkgs_own_message(self, tmp_path):
+        r, _ = self._run(tmp_path, returncode=70, stderr="Download failed\n")
+        assert r.error is True
+        assert r.results["failed"] == [{"message": "Download failed"}]
+
+    def test_failed_run_includes_the_traceback_from_the_report(self, tmp_path):
+        failure = {"recipe": "Foo", "message": "x", "traceback": "Traceback: here\n"}
+        report = {"failures": [failure], "summary_results": {}}
+        r, _ = self._run(tmp_path, returncode=70, stderr="Failed.\n", report=report)
+        assert r.results["failed"] == [
+            {"message": "Failed.", "traceback": "Traceback: here"}
+        ]
+
+    def test_failure_message_is_never_blank(self, tmp_path):
+        r, _ = self._run(tmp_path, returncode=70)
+        assert r.results["failed"] == [{"message": "AutoPkg exited with code 70"}]
+
+        # AutoPkg said it succeeded but left an empty report
+        r, _ = self._run(tmp_path)
+        assert r.error is True
+        assert r.results["failed"] == [{"message": "Invalid file"}]
 
     def test_build_recipe_batches_without_processing_order(self):
         recipes = [Recipe("Foo.upload.jamf"), Recipe("Foo.auto_install.jamf")]

@@ -4,8 +4,9 @@ import logging
 import plistlib
 import subprocess
 from datetime import datetime
-from itertools import chain
 from pathlib import Path
+
+from autopkg_wrapper.utils.autopkg_prefs import get_override_dirs, load_autopkg_prefs
 
 
 class Recipe:
@@ -22,7 +23,8 @@ class Recipe:
         )
         self.error = False
         self.results = {}
-        self.updated = False
+        self.updated = False  # Trust info was updated (--update-trust-only)
+        self.uploaded = False  # The run uploaded something to Jamf
         self.verified = None
         self.pr_url = None
         self.post_processors = post_processors
@@ -54,15 +56,21 @@ class Recipe:
         """
         return self.name
 
+    @staticmethod
+    def _prefs_options(args) -> list[str]:
+        if not args.autopkg_prefs:
+            return []
+        return ["--prefs", args.autopkg_prefs.as_posix()]
+
+    @staticmethod
+    def _verbose_options(args) -> list[str]:
+        return ["-vvvv"] if args.debug else []
+
     def verify_trust_info(self, args):
-        verbose_output = ["-vvvv"] if args.debug else []
-        prefs_file = (
-            ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-        )
         cmd = (
             [args.autopkg_bin, "verify-trust-info", self.name]
-            + verbose_output
-            + prefs_file
+            + self._verbose_options(args)
+            + self._prefs_options(args)
         )
         logging.debug(f"cmd: {cmd}")
 
@@ -79,10 +87,12 @@ class Recipe:
         return self.verified
 
     def update_trust_info(self, args):
-        prefs_file = (
-            ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-        )
-        cmd = [args.autopkg_bin, "update-trust-info", self.name] + prefs_file
+        cmd = [
+            args.autopkg_bin,
+            "update-trust-info",
+            self.name,
+            *self._prefs_options(args),
+        ]
         logging.debug(f"cmd: {cmd}")
 
         if getattr(args, "dry_run", False):
@@ -133,80 +143,29 @@ class Recipe:
 
     def _find_recipe_file_path(self, args) -> Path | None:
         """Find the full path to the recipe file."""
-        import json
-
-        # Try to get recipe override directory from args or prefs
-        recipe_override_dir = None
-
         if getattr(args, "overrides_repo_path", None):
-            recipe_override_dir = Path(args.overrides_repo_path)
-            logging.debug(f"Using overrides_repo_path: {recipe_override_dir}")
-        elif getattr(args, "autopkg_prefs", None):
-            autopkg_prefs_path = Path(args.autopkg_prefs).resolve()
+            override_dirs = [Path(args.overrides_repo_path)]
+        else:
             try:
-                if autopkg_prefs_path.suffix == ".json":
-                    with open(autopkg_prefs_path) as f:
-                        autopkg_prefs = json.load(f)
-                elif autopkg_prefs_path.suffix == ".plist":
-                    autopkg_prefs = plistlib.loads(autopkg_prefs_path.read_bytes())
-                else:
-                    return None
-
-                recipe_override_dir = Path(
-                    autopkg_prefs.get("RECIPE_OVERRIDE_DIRS", "")
-                ).resolve()
-                logging.debug(
-                    f"Using RECIPE_OVERRIDE_DIRS from prefs: {recipe_override_dir}"
-                )
-            except Exception as e:
+                prefs = load_autopkg_prefs(getattr(args, "autopkg_prefs", None))
+            except (OSError, ValueError) as e:
                 logging.debug(f"Failed to read autopkg prefs: {e}")
                 return None
-        else:
-            # Try default location
-            user_home = Path.home()
-            autopkg_prefs_path = (
-                user_home / "Library/Preferences/com.github.autopkg.plist"
-            )
-            if autopkg_prefs_path.is_file():
-                try:
-                    autopkg_prefs = plistlib.loads(
-                        autopkg_prefs_path.resolve().read_bytes()
-                    )
-                    recipe_override_dir = Path(
-                        autopkg_prefs.get("RECIPE_OVERRIDE_DIRS", "")
-                    ).resolve()
-                    logging.debug(
-                        f"Using RECIPE_OVERRIDE_DIRS from default prefs: {recipe_override_dir}"
-                    )
-                except Exception as e:
-                    logging.debug(f"Failed to read default autopkg prefs: {e}")
-                    return None
+            override_dirs = get_override_dirs(prefs)
 
-        if not recipe_override_dir or not recipe_override_dir.exists():
-            logging.debug(f"Recipe override directory not found: {recipe_override_dir}")
-            return None
-
-        # Search for the recipe file with common extensions
         # Recipe files can be: Name.recipe.yaml, Name.recipe, Name.recipe.plist
-        possible_extensions = [".recipe.yaml", ".recipe", ".recipe.plist"]
+        file_names = [
+            f"{self.name}{ext}" for ext in (".recipe.yaml", ".recipe", ".recipe.plist")
+        ]
 
-        for ext in possible_extensions:
-            recipe_file = recipe_override_dir / f"{self.name}{ext}"
-            if recipe_file.exists():
-                logging.debug(f"Found recipe file: {recipe_file}")
-                return recipe_file
-
-        # Search in subdirectories
-        logging.debug(
-            f"Searching subdirectories of {recipe_override_dir} for {self.name}"
-        )
-        for root, _dirs, files in recipe_override_dir.walk():
-            for ext in possible_extensions:
-                full_name = f"{self.name}{ext}"
-                if full_name in files:
-                    found_path = root / full_name
-                    logging.debug(f"Found recipe file in subdirectory: {found_path}")
-                    return found_path
+        for override_dir in override_dirs:
+            logging.debug(f"Searching {override_dir} for {self.name}")
+            # walk() starts with the folder itself, and yields nothing if it's missing
+            for root, _dirs, files in override_dir.walk():
+                for file_name in file_names:
+                    if file_name in files:
+                        logging.debug(f"Found recipe file: {root / file_name}")
+                        return root / file_name
 
         logging.debug(f"Recipe file not found for {self.name}")
         return None
@@ -224,94 +183,88 @@ class Recipe:
             )
             imported_items.extend(munki_results.get("data_rows", []))
 
-        return {"imported": imported_items, "failed": failed_items}
+        # JamfUploader and JSSImporter report a result when they uploaded something
+        uploaded = any(
+            key == "jss_importer_summary_result"
+            or (key.startswith("jamf") and key.endswith("uploader_summary_result"))
+            for key in report_data["summary_results"]
+        )
+
+        return {
+            "imported": imported_items,
+            "failed": failed_items,
+            "uploaded": uploaded,
+        }
+
+    def _report_path(self) -> Path:
+        report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        return Path("/private/tmp/autopkg") / f"{self.identifier}-{report_time}.plist"
+
+    def _run_command(self, args, report: Path) -> list:
+        post_processor_options = [
+            option
+            for processor in self.post_processors or []
+            for option in ("--post", processor)
+        ]
+        return (
+            [args.autopkg_bin, "run", self.name, "--report-plist", report]
+            + self._verbose_options(args)
+            + self._prefs_options(args)
+            + post_processor_options
+        )
+
+    def _report_traceback(self, report: Path) -> str:
+        """Get the traceback AutoPkg saved for a failed run, if there is one."""
+        try:
+            failures = self._parse_report(report)["failed"]
+            return str(failures[0].get("traceback") or "").strip() if failures else ""
+        except Exception as e:  # AutoPkg can stop before it writes a full report
+            logging.debug(f"No traceback in the report for {self.identifier}: {e}")
+            return ""
+
+    def _record_failure(self, message: str, traceback: str = ""):
+        failure = {"message": message}
+        if traceback:
+            failure["traceback"] = traceback
+        self.error = True
+        self.results["failed"] = [failure]
+        self.results["imported"] = ""
 
     def run(self, args):
         if getattr(args, "dry_run", False):
-            prefs_file = (
-                ["--prefs", args.autopkg_prefs.as_posix()] if args.autopkg_prefs else []
-            )
-            verbose_output = ["-vvvv"] if args.debug else []
-            post_processor_cmd = (
-                list(
-                    chain.from_iterable(
-                        [("--post", processor) for processor in self.post_processors]
-                    )
-                )
-                if self.post_processors
-                else []
-            )
-            report_dir = Path("/private/tmp/autopkg")
-            report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-            report_name = Path(f"{self.identifier}-{report_time}.plist")
-            report = report_dir / report_name
-            cmd = (
-                [args.autopkg_bin, "run", self.name, "--report-plist", report]
-                + verbose_output
-                + prefs_file
-                + post_processor_cmd
-            )
             logging.info("Dry run: would run recipe %s", self.identifier)
-            logging.debug(f"cmd: {cmd}")
+            logging.debug(f"cmd: {self._run_command(args, self._report_path())}")
             return self
+
         if self.verified is False:
-            self.error = True
-            self.results["failed"] = [
-                {"message": self.results.get("message", "Trust verification failed")}
-            ]
-            self.results["imported"] = ""
-        else:
-            report_dir = Path("/private/tmp/autopkg")
-            report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-            report_name = Path(f"{self.identifier}-{report_time}.plist")
+            self._record_failure(
+                self.results.get("message", "Trust verification failed")
+            )
+            return self
 
-            report_dir.mkdir(parents=True, exist_ok=True)
-            report = report_dir / report_name
-            report.touch(exist_ok=True)
+        report = self._report_path()
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.touch(exist_ok=True)
 
-            try:
-                prefs_file = (
-                    ["--prefs", args.autopkg_prefs.as_posix()]
-                    if args.autopkg_prefs
-                    else []
-                )
-                verbose_output = ["-vvvv"] if args.debug else []
-                post_processor_cmd = (
-                    list(
-                        chain.from_iterable(
-                            [
-                                ("--post", processor)
-                                for processor in self.post_processors
-                            ]
-                        )
-                    )
-                    if self.post_processors
-                    else []
-                )
-                cmd = (
-                    [args.autopkg_bin, "run", self.name, "--report-plist", report]
-                    + verbose_output
-                    + prefs_file
-                    + post_processor_cmd
-                )
-                logging.debug(f"cmd: {cmd}")
+        cmd = self._run_command(args, report)
+        logging.debug(f"cmd: {cmd}")
 
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode == 0:
-                    report_info = self._parse_report(report)
-                    self.results = report_info
-                else:
-                    self.error = True
-                    error_message = (result.stderr or "").strip()
-                    self.results["failed"] = [{"message": error_message}]
-                    self.results["imported"] = ""
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logging.error(f"Recipe run failed: {e}")
-                self.error = True
-                error_message = (
-                    (result.stderr or "").strip() if "result" in locals() else str(e)
+        stderr = ""
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            stderr = (result.stderr or "").strip()
+            if result.returncode == 0:
+                self.results = self._parse_report(report)
+                self.uploaded = bool(
+                    self.results.get("uploaded") and not self.results["failed"]
                 )
-                self.results["failed"] = [{"message": error_message}]
-                self.results["imported"] = ""
+            else:
+                self._record_failure(
+                    stderr or f"AutoPkg exited with code {result.returncode}",
+                    traceback=self._report_traceback(report),
+                )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logging.error(f"Recipe run failed: {e}")
+            self._record_failure(stderr or str(e) or type(e).__name__)
 
         return self

@@ -3,7 +3,7 @@ import re
 import subprocess
 from datetime import datetime
 
-from github import Github
+from github import Auth, Github, GithubException
 
 # git_info = {
 #         "override_repo_path": override_repo_path,
@@ -21,6 +21,16 @@ def git_run(*args):
     return subprocess.run(["git"] + list(args), text=True, capture_output=True)
 
 
+def _hide_credentials(text):
+    """Remove credentials from any URL in the text (https://user:token@host/...)."""
+    return re.sub(r"//[^/@\s]*@", "//", text)
+
+
+def _log_failure(action, result, level=logging.ERROR):
+    details = _hide_credentials((result.stderr or result.stdout or "").strip())
+    logging.log(level, f"Git could not {action}: {details}")
+
+
 def get_repo_info(override_repo_git_git_dir):
     remote = git_run(
         override_repo_git_git_dir, "config", "--get", "remote.origin.url"
@@ -30,13 +40,14 @@ def get_repo_info(override_repo_git_git_dir):
     # - https://github.com/<owner>/<repo>.git
     # - git@github.com:<owner>/<repo>.git
     # - ssh://git@github.com/<owner>/<repo>.git
+    # with or without the .git and a trailing slash
     m = re.search(
-        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^\s/]+?)(?:\.git)?$",
+        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^\s/]+?)(?:\.git)?/?$",
         remote,
         flags=re.IGNORECASE,
     )
     if not m:
-        raise ValueError(f"Unsupported Git remote URL: {remote}")
+        raise ValueError(f"Unsupported Git remote URL: {_hide_credentials(remote)}")
 
     owner = m.group("owner")
     repo = m.group("repo")
@@ -57,19 +68,40 @@ def get_current_branch(git_info):
 
 
 def create_branch(git_info):
-    new_branch = git_run(
-        git_info["__git_dir"], "checkout", "-b", git_info["override_trust_branch"]
-    )
-
+    """Switch to the trust branch, creating it if it doesn't exist here yet."""
+    branch = git_info["override_trust_branch"]
+    new_branch = git_run(git_info["__git_dir"], "checkout", "-b", branch)
     logging.debug(f"Git Branch: {new_branch}")
+
+    if new_branch.returncode != 0:
+        # The branch can be left over from an earlier run
+        new_branch = git_run(
+            git_info["__git_dir"], git_info["__work_tree"], "checkout", branch
+        )
+        logging.debug(f"Git Checkout: {new_branch}")
+        if new_branch.returncode != 0:
+            _log_failure(f"switch to branch {branch}", new_branch)
     return new_branch
 
 
-def stage_recipe(git_info):
-    add = git_run(git_info["__git_dir"], git_info["__work_tree"], "add", "-u")
+def stage_recipe(git_info, recipe_name=None):
+    """Stage changes to tracked files: one recipe's file, or everything."""
+    paths = []
+    if recipe_name:
+        # Match the file by name in any folder, taking the name itself literally
+        name = re.sub(r"([\\*?\[\]])", r"\\\1", recipe_name)
+        paths = ["--", f":(top,glob)**/{name}.recipe*"]
+    add = git_run(git_info["__git_dir"], git_info["__work_tree"], "add", "-u", *paths)
 
     logging.debug(f"Git Add: {add}")
     return add
+
+
+def has_staged_changes(git_info):
+    diff = git_run(
+        git_info["__git_dir"], git_info["__work_tree"], "diff", "--cached", "--quiet"
+    )
+    return diff.returncode != 0
 
 
 def commit_recipe(git_info, message):
@@ -78,6 +110,8 @@ def commit_recipe(git_info, message):
     )
 
     logging.debug(f"Git Commit: {commit}")
+    if commit.returncode != 0:
+        _log_failure("commit the updated trust info", commit)
     return commit
 
 
@@ -91,7 +125,14 @@ def pull_branch(git_info):
         git_info["override_trust_branch"],
     )
 
-    logging.debug(f"Git Branch: {pull}")
+    logging.debug(f"Git Pull: {pull}")
+    # A new branch isn't on the remote yet, so there is nothing to pull
+    if pull.returncode != 0 and "couldn't find remote ref" not in pull.stderr:
+        _log_failure(
+            f"pull branch {git_info['override_trust_branch']}", pull, logging.WARNING
+        )
+        # Don't leave the repo in the middle of a conflicting rebase
+        git_run(git_info["__git_dir"], git_info["__work_tree"], "rebase", "--abort")
     return pull
 
 
@@ -106,21 +147,72 @@ def push_branch(git_info):
     )
 
     logging.debug(f"Git Push: {push}")
+    if push.returncode != 0:
+        _log_failure(f"push branch {git_info['override_trust_branch']}", push)
     return push
 
 
+def _get_github_repo(git_info):
+    token = git_info["github_token"]
+    g = Github(auth=Auth.Token(token) if token else None)
+    return g.get_repo(git_info["override_repo_remote_ref"])
+
+
+def _validation_errors(error) -> list[dict]:
+    """The details of a GitHub "Validation Failed" response, or an empty list."""
+    if error.status != 422 or not isinstance(error.data, dict):
+        return []
+    return [e for e in error.data.get("errors") or [] if isinstance(e, dict)]
+
+
 def create_pull_request(git_info, recipe):
+    """Open a pull request for the trust branch.
+
+    Returns:
+        str: URL of the pull request, new or already open, or None if the trust branch
+        has nothing to merge
+    """
     title = f"Update Trust Information: {recipe.identifier}"
     body = f"""
 Recipe Verification information is out-of-date for {recipe.identifier}.
 Please review and merge the updated trust information for this override.
     """
 
-    g = Github(git_info["github_token"])
-    repo = g.get_repo(git_info["override_repo_remote_ref"])
-    pr = repo.create_pull(
-        title=title, body=body, head=git_info["override_trust_branch"], base="main"
-    )
+    repo = _get_github_repo(git_info)
+    head = git_info["override_trust_branch"]
+    pr = None
+
+    # "main" where there is one, otherwise whatever the repo uses instead
+    for base in dict.fromkeys(["main", repo.default_branch]):
+        try:
+            pr = repo.create_pull(title=title, body=body, head=head, base=base)
+            break
+        except GithubException as e:
+            errors = _validation_errors(e)
+            invalid_fields = {
+                err.get("field") for err in errors if err.get("code") == "invalid"
+            }
+            messages = " ".join(str(err.get("message", "")) for err in errors)
+
+            if "head" in invalid_fields:
+                logging.debug(f"Branch {head} is not on GitHub")
+                return None
+            if "No commits between" in messages:
+                logging.debug(f"Branch {head} has nothing that {base} doesn't have")
+                return None
+            if "pull request already exists" in messages:
+                owner = git_info["override_repo_remote_ref"].split("/")[0]
+                open_prs = repo.get_pulls(state="open", head=f"{owner}:{head}")
+                pr = next(iter(open_prs), None)
+                if pr is None:
+                    raise
+                logging.info(f"A pull request for {head} is already open")
+                break
+            if "base" in invalid_fields and base != repo.default_branch:
+                logging.debug(f"No {base} branch on GitHub")
+                continue
+            raise
+
     pr_url = f"{git_info['override_repo_url']}/pull/{pr.number}"
 
     logging.debug(f"PR URL: {pr_url}")
@@ -143,8 +235,7 @@ def create_issue_for_failed_recipes(git_info, failed_recipes):
         logging.debug("No failed recipes to report")
         return None
 
-    g = Github(git_info["github_token"])
-    repo = g.get_repo(git_info["override_repo_remote_ref"])
+    repo = _get_github_repo(git_info)
 
     # Create issue title and body
     current_date = datetime.now().strftime("%Y-%m-%d")

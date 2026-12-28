@@ -2,15 +2,18 @@
 import glob as glob_module
 import json
 import logging
-import plistlib
+import re
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 import autopkg_wrapper.utils.git_functions as git
 from autopkg_wrapper.models.recipe import Recipe
 from autopkg_wrapper.notifier import slack
 from autopkg_wrapper.utils.args import setup_args
+from autopkg_wrapper.utils.autopkg_prefs import get_override_dirs, load_autopkg_prefs
 from autopkg_wrapper.utils.logging import setup_logger
 from autopkg_wrapper.utils.recipe_batching import (
     build_recipe_batches,
@@ -109,38 +112,32 @@ def discover_recipes_from_glob(
 
 def get_override_repo_info(args):
     if args.overrides_repo_path:
-        recipe_override_dirs = args.overrides_repo_path
+        recipe_override_dirs = [Path(args.overrides_repo_path)]
 
     else:
-        logging.debug("Trying to determine overrides dir from default paths")
+        logging.debug("Trying to determine overrides dir from AutoPkg preferences")
+        autopkg_prefs = load_autopkg_prefs(args.autopkg_prefs)
+        # Only log the names: prefs often hold passwords and API tokens
+        logging.debug(f"autopkg prefs keys: {sorted(autopkg_prefs)}")
+        recipe_override_dirs = get_override_dirs(autopkg_prefs)
 
-        if args.autopkg_prefs:
-            autopkg_prefs_path = Path(args.autopkg_prefs).resolve()
-
-            if autopkg_prefs_path.suffix == ".json":
-                with open(autopkg_prefs_path) as f:
-                    autopkg_prefs = json.load(f)
-            elif autopkg_prefs_path.suffix == ".plist":
-                autopkg_prefs = plistlib.loads(autopkg_prefs_path.read_bytes())
-        else:
-            user_home = Path.home()
-            autopkg_prefs_path = (
-                user_home / "Library/Preferences/com.github.autopkg.plist"
-            )
-
-            if autopkg_prefs_path.is_file():
-                autopkg_prefs = plistlib.loads(
-                    autopkg_prefs_path.resolve().read_bytes()
-                )
-
-        logging.debug(f"autopkg prefs path: {autopkg_prefs_path}")
-        logging.debug(f"autopkg prefs: {autopkg_prefs}")
-        recipe_override_dirs = Path(autopkg_prefs["RECIPE_OVERRIDE_DIRS"]).resolve()
-
-    if Path(recipe_override_dirs / ".git").is_dir():
-        override_repo_path = recipe_override_dirs
-    elif Path(recipe_override_dirs.parent / ".git").is_dir():
-        override_repo_path = recipe_override_dirs.parent
+    # The repo is an overrides folder or the folder right above it. In a worktree or
+    # submodule .git is a file, so only check that it exists.
+    override_repo_path = next(
+        (
+            path
+            for override_dir in recipe_override_dirs
+            for path in (override_dir, override_dir.parent)
+            if (path / ".git").exists()
+        ),
+        None,
+    )
+    if override_repo_path is None:
+        looked_in = ", ".join(str(d) for d in recipe_override_dirs)
+        raise ValueError(
+            f"No Git repository found for the recipe overrides (looked in {looked_in}). "
+            "Set --overrides-repo-path, or use --disable-git-commands."
+        )
 
     logging.debug(f"Override Repo Path: {override_repo_path}")
 
@@ -157,31 +154,37 @@ def get_override_repo_info(args):
         "__work_tree": override_repo_git_work_tree,
         "__git_dir": override_repo_git_git_dir,
         "override_trust_branch": args.branch_name,
-        "github_token": args.github_token,
         "create_pr": args.create_pr,
     }
-
     logging.debug(git_info)
+
+    # Added last, to keep it out of the log
+    git_info["github_token"] = args.github_token
     return git_info
 
 
-def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args):
+def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args) -> bool:
+    """Commit one recipe's updated trust info to the trust branch.
+
+    Returns:
+        True if something was committed
+    """
     if getattr(args, "dry_run", False):
         logging.info(
             "Dry run: would update trust info in override repo for %s",
             recipe.identifier,
         )
-        return
+        return False
     logging.debug(f"recipe.verified: {recipe.verified}")
     logging.debug(f"disable_recipe_trust_check: {disable_recipe_trust_check}")
 
     match recipe.verified:
         case True:
             logging.debug("Not updating repo as recipe has been verified")
-            return
+            return False
         case False | None if disable_recipe_trust_check:
             logging.debug("Not updating repo as recipe verification has been disabled")
-            return
+            return False
         case False:
             logging.debug("Updating repo as recipe verification failed")
             current_branch = git.get_current_branch(git_info)
@@ -190,22 +193,74 @@ def update_recipe_repo(recipe, git_info, disable_recipe_trust_check, args):
                 logging.info(
                     "Not runing git commands as --disable-git-commands has been set"
                 )
-                return
+                return False
 
             if current_branch != git_info["override_trust_branch"]:
                 logging.debug(
                     f"override_trust_branch: {git_info['override_trust_branch']}"
                 )
-                git.create_branch(git_info)
+                if git.create_branch(git_info).returncode != 0:
+                    # Never commit to whichever branch happens to be checked out
+                    return False
 
-            git.stage_recipe(git_info)
-            git.commit_recipe(
+            git.stage_recipe(git_info, recipe_name=recipe.name)
+            return _commit_staged(
                 git_info, message=f"Updating Trust Info for {recipe.identifier}"
             )
-            git.pull_branch(git_info)
-            git.push_branch(git_info)
 
-            return
+    return False
+
+
+def _commit_staged(git_info, message) -> bool:
+    if not git.has_staged_changes(git_info):
+        logging.debug(f"Nothing staged for commit: {message}")
+        return False
+    return git.commit_recipe(git_info, message=message).returncode == 0
+
+
+def publish_trust_updates(recipe_list, git_info, args) -> bool:
+    """Commit every recipe's updated trust info, then pull and push once.
+
+    Args:
+        recipe_list: All recipes of this run
+        git_info: Details of the overrides repo
+        args: Parsed command-line arguments
+
+    Returns:
+        False if the updates did not reach the remote
+    """
+    failed_trust = [r for r in recipe_list if r.verified is False]
+    if not failed_trust:
+        return True
+
+    trust_branch = git_info["override_trust_branch"]
+    started_on_branch = git.get_current_branch(git_info) == trust_branch
+    committed = [
+        update_recipe_repo(
+            git_info=git_info,
+            recipe=r,
+            disable_recipe_trust_check=args.disable_recipe_trust_check,
+            args=args,
+        )
+        for r in failed_trust
+    ]
+    if git.get_current_branch(git_info) != trust_branch:
+        logging.error("Trust updates were not committed; see the Git error above")
+        return False
+
+    # Other changes to tracked files have always gone along with the trust updates
+    git.stage_recipe(git_info)
+    committed.append(_commit_staged(git_info, message="Updating other changed files"))
+
+    # Someone already on the trust branch may have commits of their own to push
+    if not any(committed) and not started_on_branch:
+        uncommitted = git.has_staged_changes(git_info)
+        if not uncommitted:
+            logging.info("Trust info did not change; nothing to push")
+        return not uncommitted
+
+    git.pull_branch(git_info)
+    return git.push_branch(git_info).returncode == 0
 
 
 def _needs_git_updates(recipe_list) -> bool:
@@ -223,6 +278,30 @@ def _needs_git_updates(recipe_list) -> bool:
     use this predicate to downgrade that log to DEBUG on no-op runs.
     """
     return any(r.updated is True or r.verified is False for r in recipe_list)
+
+
+def split_recipe_string(recipes: str) -> list[str]:
+    """Split a recipe string, usually from AW_RECIPES, into recipes and patterns.
+
+    Commas and line breaks separate recipes when there is a comma, otherwise any
+    whitespace does. A pattern that matches files as it stands is kept whole, because
+    its path may hold a space or a comma.
+    """
+
+    def matches_files(pattern: str) -> bool:
+        return has_glob_pattern(pattern) and bool(
+            glob_module.glob(pattern, recursive=True)
+        )
+
+    if matches_files(recipes):
+        return [recipes]
+    if "," in recipes:
+        return re.split(r"[,\n]", recipes)
+
+    parts = recipes.split()
+    if has_glob_pattern(recipes) and not any(matches_files(part) for part in parts):
+        return [recipes]
+    return parts
 
 
 def parse_recipe_list(recipes, recipe_file, post_processors, args):
@@ -252,39 +331,20 @@ def parse_recipe_list(recipes, recipe_file, post_processors, args):
             with open(recipe_file) as f:
                 recipe_list = f.read().splitlines()
     if recipes:
-        if isinstance(recipes, list):
-            # Check if any item in the list is a glob pattern
-            glob_recipes = []
-            non_glob_recipes = []
+        if isinstance(recipes, str):
+            recipes = split_recipe_string(recipes)
 
-            for recipe in recipes:
-                if has_glob_pattern(recipe):
-                    # Discover recipes using glob pattern
-                    discovered = discover_recipes_from_glob(recipe)
-                    glob_recipes.extend(discovered)
-                else:
-                    non_glob_recipes.append(recipe)
-
-            # Combine non-glob and glob-discovered recipes
-            recipe_list = non_glob_recipes + glob_recipes
-
-        elif isinstance(recipes, str):
-            # Check if the string contains glob patterns
-            if has_glob_pattern(recipes):
-                # Single glob pattern string
-                recipe_list = discover_recipes_from_glob(recipes)
-            elif recipes.find(",") != -1:
-                # Assuming recipes separated by commas
-                recipe_list = [
-                    recipe.strip() for recipe in recipes.split(",") if recipe
-                ]
-            else:
-                # Assuming recipes separated by space
-                recipe_list = [
-                    recipe.strip() for recipe in recipes.split(" ") if recipe
-                ]
+        # Named recipes come first, then the ones found by each pattern
+        recipe_list = [r for r in recipes if not has_glob_pattern(r)]
+        for pattern in filter(has_glob_pattern, recipes):
+            recipe_list.extend(discover_recipes_from_glob(pattern.strip()))
 
     if recipe_list is None:
+        if recipe_file:
+            logging.error(
+                f"No recipes read from {recipe_file}. "
+                "Recipe lists can be .json, .yaml, .yml or .txt files."
+            )
         logging.error(
             """Please provide recipes to run via the following methods:
     --recipes recipe_one.download recipe_two.download
@@ -294,13 +354,19 @@ def parse_recipe_list(recipes, recipe_file, post_processors, args):
         )
         sys.exit(1)
 
+    # Drop blank entries, such as an empty line in a recipe list
+    recipe_list = [
+        name.strip() for name in map(str, filter(None, recipe_list)) if name.strip()
+    ]
+
+    # Normalize all recipe identifiers (strip paths and extensions). This has to come
+    # before ordering, so that a dot in a folder name isn't read as a recipe type.
+    recipe_list = [normalize_recipe_identifier(name) for name in recipe_list]
+
     if args.recipe_processing_order:
         recipe_list = order_recipe_list(
             recipe_list=recipe_list, order=args.recipe_processing_order
         )
-
-    # Normalize all recipe identifiers (strip paths and extensions)
-    recipe_list = [normalize_recipe_identifier(name) for name in recipe_list]
 
     logging.info(f"Processing {len(recipe_list)} recipes.")
     recipe_map = [Recipe(name, post_processors=post_processors) for name in recipe_list]
@@ -522,6 +588,21 @@ def update_trust_only_workflow(recipe_list, args):
     return updated_recipes, skipped_recipes, failed_recipes
 
 
+def _is_report_only_run(args) -> bool:
+    """Whether to process existing reports without running any recipes.
+
+    Only when reports were named explicitly. A plain --process-reports with no recipes
+    stays an error, so a recipe list that is empty by accident doesn't go unnoticed.
+    """
+    return bool(
+        args.process_reports
+        and (args.reports_zip or args.reports_dir)
+        and args.recipes is None
+        and args.recipe_file is None
+        and not args.update_trust_only
+    )
+
+
 def main():
     args = setup_args()
     setup_logger(args.debug if args.debug else False)
@@ -530,12 +611,16 @@ def main():
     override_repo_info = None
 
     post_processors_list = parse_post_processors(post_processors=args.post_processors)
-    recipe_list = parse_recipe_list(
-        recipes=args.recipes,
-        recipe_file=args.recipe_file,
-        post_processors=post_processors_list,
-        args=args,
-    )
+    if _is_report_only_run(args):
+        logging.info("No recipes given; only processing the existing reports")
+        recipe_list = []
+    else:
+        recipe_list = parse_recipe_list(
+            recipes=args.recipes,
+            recipe_file=args.recipe_file,
+            post_processors=post_processors_list,
+            args=args,
+        )
 
     # Branch into trust-only workflow if --update-trust-only is set
     if getattr(args, "update_trust_only", False):
@@ -557,6 +642,19 @@ def main():
 
     failed_recipes = []
 
+    # Problems that make the run exit with 1. They are collected rather than raised, so
+    # that one failure doesn't cost the other recipes their trust updates,
+    # notifications and reports.
+    run_failures = []
+
+    @contextmanager
+    def keep_going(step: str):
+        try:
+            yield
+        except Exception as e:
+            logging.exception(f"{step} failed: {e}")
+            run_failures.append(step)
+
     if getattr(args, "dry_run", False):
         logging.info("Dry run enabled: no external commands will be executed")
         if args.disable_git_commands:
@@ -573,11 +671,17 @@ def main():
                 "Dry run: would process recipe %s with trust checks and run",
                 r.identifier,
             )
-        process_recipe(
-            recipe=r,
-            disable_recipe_trust_check=args.disable_recipe_trust_check,
-            args=args,
-        )
+        try:
+            process_recipe(
+                recipe=r,
+                disable_recipe_trust_check=args.disable_recipe_trust_check,
+                args=args,
+            )
+        except subprocess.CalledProcessError as e:
+            # AutoPkg could not update this recipe's trust info
+            r.error = True
+            r.results["failed"] = [{"message": r.results.get("message") or str(e)}]
+            run_failures.append(f"Trust update for {r.identifier}")
         # Git updates and notifications are applied serially after all recipes finish
         return r
 
@@ -627,6 +731,8 @@ def main():
                     if r.error or r.results.get("failed"):
                         failed_recipes.append(r)
 
+    trust_updates_pushed = True
+
     # Apply git updates serially to avoid branch/commit conflicts when
     # concurrency > 1.
     #
@@ -646,15 +752,12 @@ def main():
             logging.info("Skipping git updates (disabled)")
         else:
             logging.debug("No git updates required; --disable-git-commands is a no-op")
-    else:
-        if override_repo_info is None:
+    elif _needs_git_updates(recipe_list):
+        with keep_going("Git update"):
+            trust_updates_pushed = False
             override_repo_info = get_override_repo_info(args)
-        for r in recipe_list:
-            update_recipe_repo(
-                git_info=override_repo_info,
-                recipe=r,
-                disable_recipe_trust_check=args.disable_recipe_trust_check,
-                args=args,
+            trust_updates_pushed = publish_trust_updates(
+                recipe_list, override_repo_info, args
             )
 
     # Send notifications serially to simplify rate limiting and ordering
@@ -662,8 +765,11 @@ def main():
         if args.dry_run:
             logging.info("Dry run: skipping Slack notifications")
         else:
-            for r in recipe_list:
-                slack.send_notification(recipe=r, token=args.slack_token)
+            failed_notifications = slack.send_notifications(
+                recipe_list, token=args.slack_token
+            )
+            if failed_notifications:
+                run_failures.append("Slack notifications")
 
     # Optionally open a PR for updated trust information
     if args.create_pr and recipe_list:
@@ -672,17 +778,31 @@ def main():
         elif args.disable_git_commands:
             logging.info("Skipping PR creation (disabled git commands)")
         else:
-            if override_repo_info is None:
-                override_repo_info = get_override_repo_info(args)
-            # Choose a representative recipe for the PR title/body
-            rep_recipe = next(
-                (r for r in recipe_list if r.updated is True or r.verified is False),
-                recipe_list[0],
-            )
-            pr_url = git.create_pull_request(
-                git_info=override_repo_info, recipe=rep_recipe
-            )
-            logging.info(f"Created Pull Request for trust info updates: {pr_url}")
+            with keep_going("Pull request"):
+                if override_repo_info is None:
+                    override_repo_info = get_override_repo_info(args)
+                # Choose a representative recipe for the PR title/body
+                rep_recipe = next(
+                    (
+                        r
+                        for r in recipe_list
+                        if r.updated is True or r.verified is False
+                    ),
+                    recipe_list[0],
+                )
+                pr_url = git.create_pull_request(
+                    git_info=override_repo_info, recipe=rep_recipe
+                )
+                if pr_url:
+                    logging.info(
+                        f"Created Pull Request for trust info updates: {pr_url}"
+                    )
+                elif not trust_updates_pushed:
+                    raise RuntimeError(
+                        "No pull request opened because the trust updates were not pushed"
+                    )
+                else:
+                    logging.info("No trust updates to open a Pull Request for")
 
     # Create GitHub issue for failed recipes
     if args.create_issues and failed_recipes and args.github_token:
@@ -691,12 +811,13 @@ def main():
         elif args.disable_git_commands:
             logging.info("Skipping issue creation (disabled git commands)")
         else:
-            if override_repo_info is None:
-                override_repo_info = get_override_repo_info(args)
-            issue_url = git.create_issue_for_failed_recipes(
-                git_info=override_repo_info, failed_recipes=failed_recipes
-            )
-            logging.info(f"Created GitHub issue for failed recipes: {issue_url}")
+            with keep_going("GitHub issue"):
+                if override_repo_info is None:
+                    override_repo_info = get_override_repo_info(args)
+                issue_url = git.create_issue_for_failed_recipes(
+                    git_info=override_repo_info, failed_recipes=failed_recipes
+                )
+                logging.info(f"Created GitHub issue for failed recipes: {issue_url}")
 
     # Optionally process reports after running recipes
     if getattr(args, "process_reports", False):
@@ -707,7 +828,11 @@ def main():
         repo_url = None
         repo_path = None
         if override_repo_info is None and not args.disable_git_commands:
-            override_repo_info = get_override_repo_info(args)
+            try:
+                override_repo_info = get_override_repo_info(args)
+            except (OSError, ValueError) as e:
+                # The repo is only used to link each recipe to its file
+                logging.warning(f"Reports will not link to recipe files: {e}")
         if override_repo_info is not None:
             repo_url = override_repo_info.get("override_repo_url")
             repo_path = str(override_repo_info.get("override_repo_path"))
@@ -728,3 +853,7 @@ def main():
         )
         if rc:
             sys.exit(rc)
+
+    if run_failures:
+        logging.error(f"Finished with failures: {', '.join(run_failures)}")
+        sys.exit(1)

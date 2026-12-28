@@ -1,3 +1,1 @@
-autopkg-wrapper==2026.4.4 \
-    --hash=sha256:0e43a31ea2c25b1601ba0a19516c4c90c7ebb604f2ae260e449a57fe2ed29581 \
-    --hash=sha256:270633eadcaeb9844ff1b26b2d286e8c01884bbf83663be4c3c52e3a30bed4fc
+autopkg-wrapper==2026.4.4

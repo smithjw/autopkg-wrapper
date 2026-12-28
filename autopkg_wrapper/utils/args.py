@@ -69,6 +69,16 @@ def validate_bool(arg):
         return True
 
 
+def getenv_flag(key: str) -> bool:
+    """Read an on/off environment variable.
+
+    Any value turns the flag on, apart from a blank one or one that says no
+    ("0", "false", "no" or "f").
+    """
+    value = getenv_with_default(key, None)
+    return value is not None and validate_bool(value) is not False
+
+
 def find_github_token():
     if os.getenv("GITHUB_TOKEN", None):
         return os.getenv("GITHUB_TOKEN")
@@ -84,22 +94,20 @@ def setup_args():
     recipe_arguments.add_argument(
         "--recipe-file",
         type=validate_file,
-        default=os.getenv("AW_RECIPE_FILE", None),
-        help="Provide the list of recipes to run via a JSON file for easier management.",
+        help="Provide the list of recipes to run via a JSON, YAML or TXT file for easier management.",
     )
     recipe_arguments.add_argument(
         "--recipes",
         nargs="*",
-        default=os.getenv("AW_RECIPES", None),
         help="""
             Recipes to run via CLI flag or environment variable. If the '--recipes' flag is used, simply
             provide a space-separated list on the command line:
-                `autopkg-wrapper --recipes recipe_one.download recipe_two.download`
+                `autopkg_wrapper --recipes recipe_one.download recipe_two.download`
             Alternatively, you can provide a space/comma-separated list in the 'AW_RECIPES' environment
             variable:
                 `export AW_RECIPES="recipe_one.download recipe_two.download"`
                 `export AW_RECIPES="recipe_one.pkg,recipe_two.pkg"`
-                `autopkg-wrapper`
+                `autopkg_wrapper`
             """,
     )
     parser.add_argument(
@@ -180,7 +188,7 @@ def setup_args():
     parser.add_argument("--github-token", default=find_github_token())
     parser.add_argument(
         "--branch-name",
-        default=os.getenv(
+        default=getenv_with_default(
             "AW_TRUST_BRANCH",
             f"fix/update_trust_information/{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}",
         ),
@@ -191,7 +199,7 @@ def setup_args():
     )
     parser.add_argument(
         "--create-pr",
-        default=os.getenv("AW_CREATE_PR", False),
+        default=getenv_flag("AW_CREATE_PR"),
         action="store_true",
         help="If enabled, autopkg_wrapper will open a PR for updated trust information",
     )
@@ -202,7 +210,7 @@ def setup_args():
     )
     parser.add_argument(
         "--overrides-repo-path",
-        default=os.getenv("AW_OVERRIDES_REPO_PATH", None),
+        default=getenv_with_default("AW_OVERRIDES_REPO_PATH", None),
         type=validate_directory,
         help="""
         The path on disk to the git repository containing the autopkg overrides directory.
@@ -219,7 +227,7 @@ def setup_args():
     )
     parser.add_argument(
         "--autopkg-prefs",
-        default=os.getenv("AW_AUTOPKG_PREFS_FILE", None),
+        default=getenv_with_default("AW_AUTOPKG_PREFS_FILE", None),
         type=validate_file,
         help="""
         Path to the autopkg preferences you'd like to use
@@ -267,4 +275,19 @@ def setup_args():
         help="Exit non-zero if any errors are detected in processed reports",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    # Read these after parsing: a recipe option on the command line has to win over
+    # both environment variables, and argparse can't tell the two sources apart.
+    recipe_file_on_cli = args.recipe_file is not None
+    if not recipe_file_on_cli:
+        if args.recipes is None:
+            args.recipes = getenv_with_default("AW_RECIPES", None)
+        env_recipe_file = getenv_with_default("AW_RECIPE_FILE", None)
+        if env_recipe_file:
+            try:
+                args.recipe_file = validate_file(env_recipe_file)
+            except argparse.ArgumentTypeError as e:
+                parser.error(f"argument --recipe-file: {e}")
+
+    return args

@@ -13,7 +13,6 @@ dependencies = [
   "pygithub",
   "requests",
   "ruamel-yaml",
-  "toml",
   "urllib3>=2.8.1",  # Minimum version for security fixes (CVE-2026-97687 to -97689, CVE-2026-141412 to -141415)
 ]
 
