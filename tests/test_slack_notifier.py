@@ -69,6 +69,19 @@ class TestSlackNotifier:
             slack.send_notification(r, "https://hooks.slack")
             post.assert_not_called()
 
+    def test_error_shows_message_and_traceback(self):
+        r = DummyRecipe("Foo")
+        r.error = True
+        r.results["failed"] = [{"message": "Failed.", "traceback": "line 1"}]
+
+        with patch.object(slack.requests, "post") as post:
+            post.return_value = SimpleNamespace(status_code=200, text="ok")
+            slack.send_notification(r, "https://hooks.slack")
+
+        attachment = json.loads(post.call_args.kwargs["data"])["attachments"][0]
+        assert attachment["title"] == "Failed to import Foo"
+        assert attachment["text"] == "Error: Failed.\nTraceback: line 1\n"
+
     def test_uploaded_posts(self):
         r = DummyRecipe("Foo")
         r.verified = True

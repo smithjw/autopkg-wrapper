@@ -184,6 +184,14 @@ class TestAutopkgCommands:
         assert r.error is True
         assert r.results["failed"] == [{"message": "Download failed"}]
 
+    def test_failed_run_includes_the_traceback_from_the_report(self, tmp_path):
+        failure = {"recipe": "Foo", "message": "x", "traceback": "Traceback: here\n"}
+        report = {"failures": [failure], "summary_results": {}}
+        r, _ = self._run(tmp_path, returncode=70, stderr="Failed.\n", report=report)
+        assert r.results["failed"] == [
+            {"message": "Failed.", "traceback": "Traceback: here"}
+        ]
+
     def test_failure_message_is_never_blank(self, tmp_path):
         r, _ = self._run(tmp_path, returncode=70)
         assert r.results["failed"] == [{"message": "AutoPkg exited with code 70"}]
