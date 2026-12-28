@@ -24,9 +24,29 @@ on:
       - 'pyproject.toml'
 
 jobs:
+  # Runs before anything else, so a failed test leaves no release or tag behind
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: true
+          cache: true
+
+      - name: Run tests
+        run: mise run test
+
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    needs: [test]
     outputs:
       dry_run: ${{ steps.check-inputs.outputs.dry_run}}
       version: ${{ steps.format-version.outputs.version}}
@@ -110,9 +130,6 @@ jobs:
         with:
           install: true
           cache: true
-
-      - name: Run tests
-        run: mise run test
 
       - name: Build package
         env:
