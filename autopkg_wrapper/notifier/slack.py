@@ -65,7 +65,7 @@ def send_notification(recipe, token):
 
             if "No releases found for repo" in task_description:
                 return
-    elif recipe.updated:
+    elif recipe.uploaded:
         task_title = f"{recipe_identifier} has been uploaded to Jamf"
         task_description = f"It's time to test {recipe_identifier}!"
     else:
