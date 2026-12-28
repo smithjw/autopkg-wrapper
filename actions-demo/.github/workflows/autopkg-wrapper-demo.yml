@@ -189,6 +189,6 @@ jobs:
           echo "AUTOPKG_OVERRIDES_REPO: $AUTOPKG_OVERRIDES_REPO"
           autopkg_wrapper
         env:
-          DEBUG: ${{ github.event.inputs.debug }}
-          AUTOPKG_RECIPES: ${{ github.event.inputs.recipes }}
-          AUTOPKG_OVERRIDES_REPO_PATH: ${{ env.AUTOPKG_OVERRIDES_REPO }}
+          AW_DEBUG: ${{ github.event.inputs.debug }}
+          AW_RECIPES: ${{ github.event.inputs.recipes }}
+          AW_OVERRIDES_REPO_PATH: ${{ env.AUTOPKG_OVERRIDES_REPO }}
