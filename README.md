@@ -47,19 +47,19 @@ Run autopkg recipes
 options:
   -h, --help            show this help message and exit
   --recipe-file RECIPE_FILE
-                        Provide the list of recipes to run via a JSON file for
-                        easier management.
+                        Provide the list of recipes to run via a JSON, YAML or
+                        TXT file for easier management.
   --recipes [RECIPES ...]
                         Recipes to run via CLI flag or environment variable.
                         If the '--recipes' flag is used, simply provide a
-                        space-separated list on the command line: `autopkg-
-                        wrapper --recipes recipe_one.download
+                        space-separated list on the command line:
+                        `autopkg_wrapper --recipes recipe_one.download
                         recipe_two.download` Alternatively, you can provide a
                         space/comma-separated list in the 'AW_RECIPES'
                         environment variable: `export
                         AW_RECIPES="recipe_one.download recipe_two.download"`
                         `export AW_RECIPES="recipe_one.pkg,recipe_two.pkg"`
-                        `autopkg-wrapper`
+                        `autopkg_wrapper`
   --recipe-processing-order [RECIPE_PROCESSING_ORDER ...]
                         This option comes in handy if you include additional
                         recipe type names in your overrides and wish them to
@@ -151,10 +151,16 @@ options:
 
 ## Examples
 
-Run recipes (serial):
+Run recipes (up to 10 at a time by default):
 
 ```bash
 autopkg_wrapper --recipes Foo.download Bar.download
+```
+
+Run recipes one after another:
+
+```bash
+autopkg_wrapper --recipes Foo.download Bar.download --concurrency 1
 ```
 
 Run 3 recipes concurrently and process reports afterward:
@@ -203,8 +209,8 @@ Many command-line options can be set via environment variables for convenience i
 
 | Environment Variable         | CLI Option                  | Default                                    | Description                              |
 | ---------------------------- | --------------------------- | ------------------------------------------ | ---------------------------------------- |
-| `AW_RECIPES`                 | `--recipes`                 | None                                       | Comma or space-separated list of recipes |
-| `AW_RECIPE_FILE`             | `--recipe-file`             | None                                       | Path to recipe list file                 |
+| `AW_RECIPES`                 | `--recipes`                 | None                                       | Comma, space or line-separated recipes   |
+| `AW_RECIPE_FILE`             | `--recipe-file`             | None                                       | Path to .json, .yaml or .txt recipe list |
 | `AW_RECIPE_PROCESSING_ORDER` | `--recipe-processing-order` | None                                       | Recipe processing order                  |
 | `AW_AUTOPKG_BIN`             | `--autopkg-bin`             | `/usr/local/bin/autopkg`                   | Path to autopkg binary                   |
 | `AW_DEBUG`                   | `--debug`                   | `False`                                    | Enable debug logging                     |
@@ -221,6 +227,8 @@ Many command-line options can be set via environment variables for convenience i
 | `AW_REPORTS_RUN_DATE`        | `--reports-run-date`        | `""`                                       | Run date string for reports              |
 | `SLACK_WEBHOOK_TOKEN`        | `--slack-token`             | None                                       | Slack webhook token                      |
 | `GITHUB_TOKEN` or `GH_TOKEN` | `--github-token`            | None                                       | GitHub token for PR/issue creation       |
+
+`AW_DEBUG` and `AW_CREATE_PR` are off for `false`, `0`, `no` or `f`. A recipe option on the command line wins over both `AW_RECIPES` and `AW_RECIPE_FILE`; if only the variables are set, `AW_RECIPES` wins.
 
 ### Important: Empty String Behavior
 
@@ -310,6 +318,10 @@ Notes:
 - During recipe runs, per‑recipe plist reports are written to `/private/tmp/autopkg`.
 - Log output references full recipe identifiers (for example, `Foo.upload.jamf`) and batch logs list recipe identifiers grouped by type.
 - When `--process-reports` is supplied without `--reports-zip` or `--reports-dir`, the tool processes `/private/tmp/autopkg`.
+- Recipes are optional when `--process-reports` comes with `--reports-zip` or `--reports-dir`. Only the existing reports are processed then.
+- When trust info has changed, each recipe gets its own commit on the trust branch, and the branch is pushed once. The overrides repo is the folder given with `--overrides-repo-path`, or one from `RECIPE_OVERRIDE_DIRS` in the AutoPkg preferences, or the folder right above it.
+- With `--create-pr`, the pull request goes to `main`, or to the repo's default branch if there is no `main`. Nothing is opened when no trust info changed.
+- A recipe that fails does not change the exit code, unless `--process-reports --reports-strict` is used. If trust info can't be updated, the overrides repo can't be found, or Slack or GitHub returns an error, the rest of the run still finishes and the exit code is 1. A failed commit or push is logged as an error.
 - If `AUTOPKG_JSS_URL`, `AUTOPKG_CLIENT_ID`, and `AUTOPKG_CLIENT_SECRET` are set, uploaded package rows are enriched with Jamf package links.
   - No extra CLI flag is required; enrichment runs automatically when all three env vars are present.
 
