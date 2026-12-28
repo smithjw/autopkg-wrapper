@@ -23,7 +23,8 @@ class Recipe:
         )
         self.error = False
         self.results = {}
-        self.updated = False
+        self.updated = False  # Trust info was updated (--update-trust-only)
+        self.uploaded = False  # The run uploaded something to Jamf
         self.verified = None
         self.pr_url = None
         self.post_processors = post_processors
@@ -182,7 +183,18 @@ class Recipe:
             )
             imported_items.extend(munki_results.get("data_rows", []))
 
-        return {"imported": imported_items, "failed": failed_items}
+        # JamfUploader and JSSImporter report a result when they uploaded something
+        uploaded = any(
+            key == "jss_importer_summary_result"
+            or (key.startswith("jamf") and key.endswith("uploader_summary_result"))
+            for key in report_data["summary_results"]
+        )
+
+        return {
+            "imported": imported_items,
+            "failed": failed_items,
+            "uploaded": uploaded,
+        }
 
     def _report_path(self) -> Path:
         report_time = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
@@ -231,6 +243,9 @@ class Recipe:
             stderr = (result.stderr or "").strip()
             if result.returncode == 0:
                 self.results = self._parse_report(report)
+                self.uploaded = bool(
+                    self.results.get("uploaded") and not self.results["failed"]
+                )
             else:
                 self._record_failure(
                     stderr or f"AutoPkg exited with code {result.returncode}"

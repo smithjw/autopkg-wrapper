@@ -13,6 +13,7 @@ class DummyRecipe:
         self.verified = None
         self.error = False
         self.updated = False
+        self.uploaded = False
         self.results = {"failed": []}
 
     @property
@@ -68,17 +69,28 @@ class TestSlackNotifier:
             slack.send_notification(r, "https://hooks.slack")
             post.assert_not_called()
 
-    def test_updated_posts(self):
+    def test_uploaded_posts(self):
         r = DummyRecipe("Foo")
         r.verified = True
-        r.updated = True
+        r.uploaded = True
 
         with patch.object(slack.requests, "post") as post:
             post.return_value = SimpleNamespace(status_code=200, text="ok")
             slack.send_notification(r, "https://hooks.slack")
 
         payload = json.loads(post.call_args.kwargs["data"])
-        assert "has been uploaded" in payload["attachments"][0]["title"]
+        attachment = payload["attachments"][0]
+        assert attachment["title"] == "Foo has been uploaded to Jamf"
+        assert attachment["text"] == "It's time to test Foo!"
+        assert attachment["color"] == "good"
+
+    def test_nothing_uploaded_does_not_post(self):
+        r = DummyRecipe("Foo")
+        r.verified = True
+
+        with patch.object(slack.requests, "post") as post:
+            slack.send_notification(r, "https://hooks.slack")
+            post.assert_not_called()
 
 
 class TestSendNotifications:

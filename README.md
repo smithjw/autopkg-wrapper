@@ -322,6 +322,7 @@ Notes:
 - When trust info has changed, each recipe gets its own commit on the trust branch, and the branch is pushed once. The overrides repo is the folder given with `--overrides-repo-path`, or one from `RECIPE_OVERRIDE_DIRS` in the AutoPkg preferences, or the folder right above it.
 - With `--create-pr`, the pull request goes to `main`, or to the repo's default branch if there is no `main`. Nothing is opened when no trust info changed.
 - A recipe that fails does not change the exit code, unless `--process-reports --reports-strict` is used. If trust info can't be updated, the overrides repo can't be found, or Slack or GitHub returns an error, the rest of the run still finishes and the exit code is 1. A failed commit or push is logged as an error.
+- With a Slack webhook set, a message is sent for each recipe that fails trust verification, fails to run, or uploads something to Jamf. A recipe that had nothing new to upload stays quiet.
 - If `AUTOPKG_JSS_URL`, `AUTOPKG_CLIENT_ID`, and `AUTOPKG_CLIENT_SECRET` are set, uploaded package rows are enriched with Jamf package links.
   - No extra CLI flag is required; enrichment runs automatically when all three env vars are present.
 
