@@ -115,6 +115,9 @@ Tests:
 - Place tests in `tests/` with `test_*.py` naming.
 - Use `pytest` fixtures or `SimpleNamespace` for lightweight args.
 - Mock subprocess calls rather than invoking external tools.
+- Give each third-party package the wrapper calls a test in
+  `tests/test_real_packages.py`, which uses the installed package instead of a mock.
+  Dependabot's updates merge by themselves when the tests pass.
 
 Docs:
 
