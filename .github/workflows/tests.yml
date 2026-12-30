@@ -1,0 +1,27 @@
+name: Tests
+
+# Runs on every pull request, so main can require it. The tests in
+# build-publish.yml only run when the package or its dependencies change, and a
+# required check that never runs would block the pull request for good.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: true
+          cache: true
+
+      - name: Run tests
+        run: mise run test
