@@ -27,6 +27,12 @@ Run tests:
 mise run test
 ```
 
+Run tests and show which lines they miss:
+
+```bash
+mise run coverage
+```
+
 Run a single test file:
 
 ```bash

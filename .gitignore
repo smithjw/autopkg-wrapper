@@ -2,6 +2,7 @@
 __pycache__/
 .ruff_cache/
 dist/
+.coverage
 
 .DS_Store
 .envrc

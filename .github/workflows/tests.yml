@@ -24,4 +24,4 @@ jobs:
           cache: true
 
       - name: Run tests
-        run: mise run test
+        run: mise run coverage
