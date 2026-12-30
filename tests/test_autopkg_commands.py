@@ -1,8 +1,11 @@
 import plistlib
+import subprocess
 import tempfile
 from pathlib import Path as RealPath
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from autopkg_wrapper.models.recipe import Recipe
 from autopkg_wrapper.utils.recipe_batching import (
@@ -248,3 +251,53 @@ class TestAutopkgCommands:
                 "recipes": ["Bar.auto_install.jamf"],
             },
         ]
+
+
+class TestTidyAfterTrustUpdate:
+    def _update(self, tmp_path, file_name, text="Process: []\nIdentifier: a\n"):
+        recipe_file = tmp_path / file_name
+        recipe_file.write_text(text)
+        args = SimpleNamespace(
+            autopkg_prefs=None,
+            autopkg_bin="autopkg",
+            dry_run=False,
+            overrides_repo_path=tmp_path,
+        )
+        with patch("autopkg_wrapper.models.recipe.subprocess.check_call"):
+            Recipe("Foo.download").update_trust_info(args)
+        return recipe_file.read_text()
+
+    def test_yaml_override_is_tidied(self, tmp_path):
+        tidied = self._update(tmp_path, "Foo.download.recipe.yaml")
+        assert tidied == "Identifier: a\n\nProcess: []\n"
+
+    def test_plist_override_is_left_alone(self, tmp_path):
+        text = "<plist><dict/></plist>"
+        assert self._update(tmp_path, "Foo.download.recipe", text) == text
+
+    def test_override_that_cannot_be_tidied_is_left_alone(self, tmp_path, caplog):
+        text = "a: 1\na: 2\n"
+        assert self._update(tmp_path, "Foo.download.recipe.yaml", text) == text
+        assert "Failed to tidy recipe: Foo.download" in caplog.text
+
+    def test_failed_update_is_raised(self):
+        args = SimpleNamespace(autopkg_prefs=None, autopkg_bin="autopkg", dry_run=False)
+        error = subprocess.CalledProcessError(1, "autopkg")
+        with (
+            patch(
+                "autopkg_wrapper.models.recipe.subprocess.check_call", side_effect=error
+            ),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            Recipe("Foo.download").update_trust_info(args)
+
+
+def test_recipe_with_bad_trust_info_does_not_run():
+    recipe = Recipe("Foo.download")
+    recipe.verified = False
+    recipe.results["message"] = "bad trust"
+    with patch("autopkg_wrapper.models.recipe.subprocess.run") as run:
+        recipe.run(SimpleNamespace(dry_run=False))
+    run.assert_not_called()
+    assert recipe.error is True
+    assert recipe.results["failed"] == [{"message": "bad trust"}]

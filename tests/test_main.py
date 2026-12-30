@@ -16,6 +16,11 @@ import pytest
 from autopkg_wrapper import autopkg_wrapper as wrapper
 from autopkg_wrapper.models.recipe import Recipe
 
+REAL_RECIPE_METHODS = {
+    name: getattr(Recipe, name)
+    for name in ("verify_trust_info", "update_trust_info", "run")
+}
+
 
 @pytest.fixture
 def run(monkeypatch, tmp_path):
@@ -145,6 +150,79 @@ class TestPullRequestStep:
         calls.publish.return_value = False
         calls.git.create_pull_request.return_value = None
         assert run("--recipes", "BadTrust.x", "--create-pr").exit_code == 1
+
+
+class TestDryRun:
+    @pytest.fixture
+    def no_commands(self, run, monkeypatch):
+        def not_allowed(*_args, **_kwargs):
+            raise AssertionError("a dry run must not start a command")
+
+        # The real methods, so that their own dry run checks are tested too
+        for name, method in REAL_RECIPE_METHODS.items():
+            monkeypatch.setattr(Recipe, name, method)
+        monkeypatch.setattr(subprocess, "run", not_allowed)
+        monkeypatch.setattr(subprocess, "check_call", not_allowed)
+
+    @pytest.mark.parametrize("order", [[], ["--recipe-processing-order", "upload"]])
+    def test_nothing_is_run_changed_or_sent(self, run, no_commands, caplog, order):
+        with caplog.at_level("INFO"):
+            calls = run(
+                "--recipes", "A.upload", "B.x", "--dry-run", *order, *EVERYTHING
+            )
+
+        assert calls.exit_code == 0
+        for step in (calls.publish, calls.slack, calls.reports, calls.repo_info):
+            step.assert_not_called()
+        assert calls.git.mock_calls == []
+        for name in ("A.upload", "B.x"):
+            assert f"Dry run: would run recipe {name}" in caplog.text
+
+    def test_trust_updates_are_only_described(self, run, no_commands, caplog):
+        with caplog.at_level("INFO"):
+            calls = run("--recipes", "A.x", "--update-trust-only", "--dry-run")
+        assert calls.exit_code == 0
+        assert "Dry run: would verify trust info for A.x" in caplog.text
+
+
+class TestProcessingOrder:
+    def test_a_type_finishes_before_the_next_one_starts(self, run, caplog):
+        with caplog.at_level("INFO"):
+            calls = run(
+                *("--recipes", "A.install", "B.upload", "Fails.upload", "C.install"),
+                *("--recipe-processing-order", "upload", "install"),
+                *("--concurrency", "4", "--debug", *EVERYTHING),
+            )
+
+        assert set(calls.ran[:2]) == {"B.upload", "Fails.upload"}
+        assert set(calls.ran[2:]) == {"A.install", "C.install"}
+        assert "Batch type=upload count=2" in caplog.text
+        failed = calls.git.create_issue_for_failed_recipes.call_args.kwargs
+        assert [r.name for r in failed["failed_recipes"]] == ["Fails.upload"]
+
+
+class TestGitCommandsDisabled:
+    def test_recipes_and_notifications_still_run(self, run):
+        calls = run(
+            "--recipes", "BadTrust.x", "Fails.x", "--disable-git-commands", *EVERYTHING
+        )
+        assert calls.exit_code == 0
+        assert calls.ran == ["Fails.x"]
+        assert calls.slack.called
+        assert calls.reports.called
+        calls.publish.assert_not_called()
+        calls.repo_info.assert_not_called()
+        assert calls.git.mock_calls == []
+
+
+class TestUpdateTrustOnly:
+    @pytest.mark.parametrize(
+        ("recipe", "exit_code"), [("A.x", 0), ("BadTrust.x", 0), ("NoUpdate.x", 1)]
+    )
+    def test_updates_without_running_anything(self, run, recipe, exit_code):
+        calls = run("--recipes", recipe, "--update-trust-only")
+        assert calls.exit_code == exit_code
+        assert calls.ran == []
 
 
 class TestReportsOnly:
