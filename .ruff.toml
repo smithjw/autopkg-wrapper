@@ -2,7 +2,16 @@ line-length = 88
 target-version = "py314"
 
 [lint]
-select = ["E", "F", "I", "B", "UP", "C4", "SIM"]
+# Rules that older code still breaks are in tests/test_conventions.py
+select = [
+  "E", "F", "I", "B", "UP", "C4", "SIM",
+  "N",       # snake_case, PascalCase and UPPER_SNAKE_CASE names
+  "S602",    # no shell=True
+  "S604",
+  "S605",    # no os.system or os.popen
+  "T20",     # logging instead of print
+  "TID252",  # no relative imports
+]
 ignore = [
   "E501",
 ]

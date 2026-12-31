@@ -15,6 +15,7 @@ This project uses `uv` for dependency management and `mise` tasks for common wor
 ```bash
 mise run install
 mise run test
+mise run lint
 mise run build
 ```
 

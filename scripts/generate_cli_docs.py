@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -21,6 +22,8 @@ def _render_cli_block() -> str:
         check=True,
         text=True,
         capture_output=True,
+        # The same width and no colours, whatever terminal this runs in
+        env={**os.environ, "COLUMNS": "80", "PYTHON_COLORS": "0"},
     )
     help_text = result.stdout.rstrip()
     return "\n".join(

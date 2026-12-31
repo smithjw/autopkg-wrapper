@@ -20,6 +20,10 @@ description = "Run unit tests and show which lines they miss"
 # Not in the dev group, because changing uv.lock makes a release
 run = "uv run --with pytest-cov==7.1.0 pytest -v --cov=autopkg_wrapper --cov-report=term-missing"
 
+[tasks.lint]
+description = "Check style and formatting, without changing files"
+run = ["uv run ruff check .", "uv run ruff format --check ."]
+
 [tasks.docs-cli]
 description = "Regenerate CLI docs section"
 run = "uv run --script scripts/generate_cli_docs.py"
